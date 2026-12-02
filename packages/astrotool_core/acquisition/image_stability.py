@@ -83,6 +83,11 @@ def check_image_stability(
     tiers: list[str] = []
     for before, after in zip(frames, frames[1:], strict=False):
         offset, tier = measure_translation_offset_with_tier(before, after)
+        if offset is None:
+            # A smooth, featureless view has nothing left once its gradient is removed, so a
+            # shift cannot be measured -- but it can still be told to be the same view
+            # (field bundle 657d6f56: Main read "not stable" over a plain sky).
+            offset, tier = measure_translation_offset_with_tier(before, after, filtered=False)
         tiers.append(tier)
         if offset is None:
             return StabilityCheckResult(
