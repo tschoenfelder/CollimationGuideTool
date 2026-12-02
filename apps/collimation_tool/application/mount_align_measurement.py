@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import Literal
 
 import numpy as np
-from astrotool_core.focus.disc_locator import locate_main_disc
+from astrotool_core.focus.disc_locator import locate_all_discs
 from astrotool_core.mount import AxisDirection, AxisResponse, MountAxis, response_from_positions
 from astrotool_core.target.detector import detect_sources
 from astrotool_core.target.translation_offset import measure_translation_offset
@@ -50,8 +50,16 @@ def measure(
     centroid in each frame, not from whole-frame correlation. It is located as a disc (it may
     be large and defocused, field bundle 10e89885)."""
     if artificial_star:
-        disc = None if frame is None else locate_main_disc(frame)
-        return None if disc is None else (disc.x, disc.y)
+        discs = [] if frame is None else locate_all_discs(frame)
+        if not discs:
+            return None
+        if len(discs) > 1:
+            # Field bundles 826c2459 / 7dca60d4 (2026-12-02): four lamps of almost the same size.
+            # "The largest disc" jumped from one lamp to another between frames, and the
+            # displacement read the distance between lamps (711, 502, -314 px for one move).
+            # A constellation is followed whole: the frame goes to the correlation.
+            return frame
+        return (discs[0].x, discs[0].y)
     if mode == "star":
         return measure_brightest_source(frame)
     return frame  # "terrestrial" -- any frame at all is usable here
@@ -71,6 +79,8 @@ def build_response(
     in as the "after" position relative to a `(0, 0)` "before" instead. Returns None if
     terrestrial mode's correlation didn't find enough shared structure to trust (see
     `measure_translation_offset`'s own docstring)."""
+    if isinstance(before, tuple) != isinstance(after, tuple):
+        return None  # one view held a single disc, the other a constellation: not comparable
     if mode == "star" or isinstance(before, tuple):
         # A centroid measurement (a star, or an artificial star on a terrestrial move).
         assert isinstance(before, tuple) and isinstance(after, tuple)
