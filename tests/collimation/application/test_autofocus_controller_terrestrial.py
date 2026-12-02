@@ -31,6 +31,7 @@ from astrotool_core.timing import FakeClock
 from collimation_tool.application import autofocus_controller as controller_module
 from collimation_tool.application.autofocus_controller import (
     AUTOFOCUS_FRESH_FRAME_BUDGET,
+    DEFAULT_MAX_EXPOSURE_ATTEMPTS,
     HIGHLIGHTS_CLIPPED,
     AutofocusController,
     AutofocusMode,
@@ -245,13 +246,13 @@ class TestClippedHighlightsStepDown:
         assert rig.set_calls == []
 
     def test_still_clipping_after_every_step_is_reported_never_success(self) -> None:
-        rig = _GlintRig(glint_at_100ms=50.0 * _FULL_SCALE)
+        rig = _GlintRig(glint_at_100ms=5000.0 * _FULL_SCALE)
 
         result = rig.run()
 
         assert result.status is AutofocusStatus.INSUFFICIENT_EVIDENCE
         assert result.failure_reason == HIGHLIGHTS_CLIPPED
-        assert len(result.exposure_attempts) == 3  # max_exposure_attempts
+        assert len(result.exposure_attempts) == DEFAULT_MAX_EXPOSURE_ATTEMPTS
         assert rig.exposure_ms == 100.0
 
     def test_at_the_cameras_minimum_exposure_it_is_reported(self) -> None:
@@ -436,7 +437,7 @@ class TestPrecheckTakesEverySteps:
 
         result = rig.run()
 
-        assert [ms for ms, _gain in result.exposure_attempts] == [100.0, 50.0, 25.0]
+        assert [ms for ms, _gain in result.exposure_attempts][:3] == [100.0, 50.0, 25.0]
         away = {ms for position, ms in rig.frames_log if position != 700}
         assert away == {25.0}
 

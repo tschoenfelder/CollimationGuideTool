@@ -207,6 +207,20 @@ class TestSeveralOverExposedStars:
         rig.exposure_ms = 250.0
         assert rig.peak() > 3 * _FULL_SCALE  # by construction still clipped at the minimum
 
+    def test_saturation_left_on_the_curve_at_the_attempt_cap_is_never_reported_as_focused(
+        self,
+    ) -> None:
+        # Field bundle 238537f7: the start looked unclipped, the star saturated nearer focus, the
+        # retries ran out -- the unsaturated side of the curve was reported as ALREADY_FOCUSED.
+        _rig, _focuser, _clock, result = _run(
+            stars=((350.0, 256.0, 1.0),),
+            rig_options={"peak_at_focus": 2.0e5},
+            max_exposure_attempts=1,
+        )
+
+        assert result.status is AutofocusStatus.NO_USABLE_EVIDENCE, result
+        assert result.failure_reason == SATURATED_AT_MIN_EXPOSURE
+
     def test_the_step_cap_ends_it_as_saturated_at_min_exposure(self) -> None:
         rig, focuser, _clock, result = _run(max_acquisition_exposure_steps=3)
 
