@@ -375,9 +375,9 @@ class BoundedFocusSearcher:
 
     @staticmethod
     def _lacks_detail(run: _Run) -> bool:
-        """No measurement of the run had enough real detail to tell where focus is."""
-        valid = [sample for sample in run.samples if sample.valid]
-        return len(valid) >= 2 and all(sample.confidence < _LOW_CONFIDENCE for sample in valid)
+        """The typical measurement of the run had too little real detail to tell where focus is."""
+        confidences = sorted(sample.confidence for sample in run.samples if sample.valid)
+        return len(confidences) >= 2 and confidences[len(confidences) // 2] < _LOW_CONFIDENCE
 
     def sweep(
         self,
