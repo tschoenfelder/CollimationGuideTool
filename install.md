@@ -468,6 +468,11 @@ terminal) after upgrading — there is no background service to restart.
 
 ### Config migration notes
 
+**Focuser approach (2026-12-02).** The last move of every Auto Focus run goes from higher to
+lower focuser positions (the focuser has hysteresis): it first goes `backlash_steps` above the
+target, then down onto it. `backlash_steps` is optional under `[autofocus]` (default 100, `0`
+turns the extra move off); a missing or malformed value gives the default.
+
 **RA/Dec steps are fixed angles: 1, 5 and 20 degrees (2026-11-18).** On a mount with
 angular moves (Terrestrial mode) the RA/Dec buttons turn the RA or Dec AXIS by Small 1°,
 Medium 5° and Large 20° at any Dec (2026-11-18, diag fd84c75f; `nudge_small_deg`, `nudge_medium_deg`, `nudge_large_deg` under `[mount_alignment]`),

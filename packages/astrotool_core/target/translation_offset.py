@@ -236,6 +236,40 @@ def max_unaliased_shift_px(shape: tuple[int, int]) -> tuple[int, int]:
     return width // 2, height // 2
 
 
+def _box_blur(frame: np.ndarray, size: int) -> np.ndarray:
+    """`size` x `size` mean filter (edges reflected), via cumulative sums."""
+    pad = size // 2
+    padded = np.pad(frame, pad, mode="reflect")
+    sums = np.pad(np.cumsum(np.cumsum(padded, axis=0), axis=1), ((1, 0), (1, 0)))
+    height, width = frame.shape
+    window = (
+        sums[size : size + height, size : size + width]
+        - sums[:height, size : size + width]
+        - sums[size : size + height, :width]
+        + sums[:height, :width]
+    )
+    return np.asarray(window / (size * size))
+
+
+#: The smooth part of a frame (sky gradient, vignetting, the brightness of a big shape) is
+#: removed before correlating: a mean-subtracted frame with a strong gradient correlates best at
+#: zero shift whatever moved (field bundle 8dc5b540, 2026-12-02: on the real calibration frames
+#: of a daytime scene 18 of 30 known shifts read as a confident (0, 0) at score 0.9-0.99; with
+#: this 27 of 30 are right). The filter is a box blur of about 1/32 of the frame's short side,
+#: applied twice; results hardly depend on its size from 17 to 129 px.
+_HIGHPASS_FRACTION = 32
+_HIGHPASS_MIN_PX = 5
+
+
+def _high_pass(frame: np.ndarray) -> np.ndarray:
+    data = frame.astype(np.float64)
+    size = max(_HIGHPASS_MIN_PX, min(data.shape) // _HIGHPASS_FRACTION) | 1
+    if size >= min(data.shape):
+        return data
+    smooth: np.ndarray = _box_blur(_box_blur(data, size), size)
+    return np.asarray(data - smooth)
+
+
 def _correlate(before: np.ndarray, after: np.ndarray) -> tuple[float, float, float] | None:
     """The shared normalized-cross-correlation core -- mean-subtract,
     energy-normalize, FFT-correlate, find the peak, unwrap it to a
@@ -247,8 +281,10 @@ def _correlate(before: np.ndarray, after: np.ndarray) -> tuple[float, float, flo
     duplicating it -- see that function's own docstring for why
     unwhitened, energy-normalized correlation is used at all."""
     height, width = before.shape
-    b = before.astype(np.float64) - before.mean()
-    a = after.astype(np.float64) - after.mean()
+    b = _high_pass(before)
+    a = _high_pass(after)
+    b = b - b.mean()
+    a = a - a.mean()
     energy_norm = np.sqrt(np.sum(b * b) * np.sum(a * a))
     if energy_norm <= 0.0:
         return None

@@ -189,7 +189,8 @@ class AutofocusController:
         max_coarse_steps: int = 20,
         max_consecutive_no_improve: int = 2,
         improvement_fraction: float = 0.05,
-        final_approach_direction: int = 1,
+        final_approach_direction: int = -1,
+        backlash_steps: int = 100,
         envelope_steps: int = DEFAULT_ENVELOPE_STEPS,
         wide_span: int = DEFAULT_WIDE_SPAN,
         wide_step: int = DEFAULT_WIDE_STEP,
@@ -252,6 +253,7 @@ class AutofocusController:
         self._max_consecutive_no_improve = max_consecutive_no_improve
         self._improvement_fraction = improvement_fraction
         self._final_approach_direction = final_approach_direction
+        self._backlash_steps = backlash_steps
         self._envelope_steps = envelope_steps
         self._wide_span = wide_span
         self._wide_step = max(1, wide_step)
@@ -302,6 +304,7 @@ class AutofocusController:
                     max_consecutive_no_improve=self._max_consecutive_no_improve,
                     improvement_fraction=self._improvement_fraction,
                     final_approach_direction=self._final_approach_direction,
+                    backlash_steps=self._backlash_steps,
                     envelope_steps=self._envelope_steps,
                     allow_invalid_samples=artificial, require_improvement=artificial,
                     report_flat=terrestrial, clock=self._clock,
@@ -433,6 +436,7 @@ class AutofocusController:
             max_consecutive_no_improve=self._max_consecutive_no_improve,
             improvement_fraction=self._improvement_fraction,
             final_approach_direction=self._final_approach_direction,
+                    backlash_steps=self._backlash_steps,
             envelope_steps=self._envelope_steps, report_flat=False, clock=self._clock,
         ).search(measure, cancel_check)
         return replace(
@@ -484,13 +488,19 @@ class AutofocusController:
 
     def _return_to(self, position: int) -> None:
         """Best-effort return to the original start position between
-        exposure attempts (same bounds as the search itself: it is P0)."""
-        self._focuser.move_absolute(position)
-        poll_until(
-            lambda: not self._focuser.is_moving(),
-            timeout_s=_RETURN_SETTLE_TIMEOUT_S, interval_s=_RETURN_POLL_INTERVAL_S,
-            clock=self._clock,
-        )
+        exposure attempts (same bounds as the search itself: it is P0). The last move comes
+        from the final-approach direction, as in the search (the focuser has hysteresis)."""
+        targets = [position]
+        if self._backlash_steps > 0:
+            beyond = position - self._final_approach_direction * self._backlash_steps
+            targets.insert(0, max(0, beyond))
+        for target in targets:
+            self._focuser.move_absolute(target)
+            poll_until(
+                lambda: not self._focuser.is_moving(),
+                timeout_s=_RETURN_SETTLE_TIMEOUT_S, interval_s=_RETURN_POLL_INTERVAL_S,
+                clock=self._clock,
+            )
 
     def _build_measurer(
         self, mode: AutofocusMode, tracker: StarTargetTracker

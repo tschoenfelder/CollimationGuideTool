@@ -188,7 +188,8 @@ class BoundedFocusSearcher:
         max_coarse_steps: int = 20,
         max_consecutive_no_improve: int = 2,
         improvement_fraction: float = 0.05,
-        final_approach_direction: int = 1,
+        final_approach_direction: int = -1,
+        backlash_steps: int = 100,
         envelope_steps: int = DEFAULT_ENVELOPE_STEPS,
         device_min_position: int = 0,
         move_settle_timeout_s: float = 10.0,
@@ -214,7 +215,11 @@ class BoundedFocusSearcher:
         self._max_coarse_steps = max_coarse_steps
         self._max_consecutive_no_improve = max_consecutive_no_improve
         self._improvement_fraction = improvement_fraction
+        #: Direction of the LAST move into any position the search settles on (-1: from
+        #: higher to lower positions, the operator's rule, 2026-12-02), after first going
+        #: `backlash_steps` beyond it the other way -- the focuser has hysteresis.
         self._final_dir = final_approach_direction
+        self._backlash_steps = max(0, backlash_steps)
         self._envelope_steps = envelope_steps
         self._device_min_position = device_min_position
         self._move_settle_timeout_s = move_settle_timeout_s
@@ -432,7 +437,7 @@ class BoundedFocusSearcher:
             )
             reason = None if status is AutofocusStatus.NO_USABLE_EVIDENCE else NO_SHARPNESS_PEAK
             return self._make_result(run, status, None, failure_reason=reason)
-        self._move_to(run, run.best_position)
+        self._land(run, run.best_position)
         return self._make_result(run, AutofocusStatus.SUCCESS, run.best_value)
 
     def _sweep_sample(self, run: _Run, measure: FocusMeasurer, position: int) -> None:
@@ -547,10 +552,7 @@ class BoundedFocusSearcher:
         backlash requirement -- makes sure the very last physical move
         into it comes from the configured `final_approach_direction`,
         regardless of which way the hill-climb itself scanned."""
-        self._move_to(run, run.best_position)
-        if direction != self._final_dir:
-            self._move_to(run, run.best_position - self._final_dir * self._fine_step)
-            self._move_to(run, run.best_position)
+        self._land(run, run.best_position)
 
         final_sample = measure()
         if not isinstance(final_sample, FocusSample):
@@ -559,6 +561,14 @@ class BoundedFocusSearcher:
             return None
         self._record(run, run.best_position, final_sample)
         return final_sample.value
+
+    def _land(self, run: _Run, position: int) -> None:
+        """Settle on `position` with the last move in the final-approach direction: first
+        `backlash_steps` beyond it on the other side, then onto it. Always -- which way the
+        search arrived does not matter, the focuser's hysteresis does."""
+        if self._backlash_steps > 0:
+            self._move_to(run, position - self._final_dir * self._backlash_steps)
+        self._move_to(run, position)
 
     def _better(self, candidate: float, baseline: float) -> bool:
         if self._higher_is_better:
