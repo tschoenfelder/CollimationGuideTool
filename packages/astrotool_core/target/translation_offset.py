@@ -270,7 +270,56 @@ def _high_pass(frame: np.ndarray) -> np.ndarray:
     return np.asarray(data - smooth)
 
 
-def _correlate(before: np.ndarray, after: np.ndarray) -> tuple[float, float, float] | None:
+#: Weighting by structure (field bundle 657d6f56, 2026-12-02): in a daytime scene the detail is
+#: often a tree line or a pylon at one side of a mostly smooth frame; the rest is sensor noise,
+#: which dilutes the normalised score (real matches read 0.11-0.27, near the 0.15 floor, and
+#: were refused). Blocks of the high-passed frame count in proportion to how far their gradient
+#: energy rises above the frame's typical (noise) block. Unrelated noise still scores about
+#: 0.06 at most, real matches about twice what they scored unweighted.
+_WEIGHT_BLOCKS_PER_SIDE = 32
+_WEIGHT_NOISE_MARGIN = 1.2
+_WEIGHT_FULL_AT_TOP_SHARE = 0.5
+#: Without a clear structured part (the top blocks barely above the median) nothing is weighted.
+_WEIGHT_MIN_CONTRAST = 1.3
+
+
+def _structure_weight(high_passed: np.ndarray) -> np.ndarray | None:
+    """Per-pixel 0..1 weight: the structured part of `high_passed`; None when no part of the
+    frame stands out from the rest (a uniformly textured frame)."""
+    height, width = high_passed.shape
+    block = max(4, min(height, width) // _WEIGHT_BLOCKS_PER_SIDE)
+    rows, cols = height // block, width // block
+    if rows < 4 or cols < 4:
+        return None
+    gx = np.diff(high_passed, axis=1, prepend=high_passed[:, :1])
+    gy = np.diff(high_passed, axis=0, prepend=high_passed[:1, :])
+    energy = (gx * gx + gy * gy)[: rows * block, : cols * block]
+    blocks = energy.reshape(rows, block, cols, block).mean(axis=(1, 3))
+    typical = float(np.median(blocks))
+    top = float(np.percentile(blocks, 95))
+    if typical <= 0.0 or top < _WEIGHT_MIN_CONTRAST * typical:
+        return None
+    floor = _WEIGHT_NOISE_MARGIN * typical
+    span = _WEIGHT_FULL_AT_TOP_SHARE * top - floor
+    if span <= 0.0:
+        return None
+    weights = np.clip((blocks - floor) / span, 0.0, 1.0)
+    full = np.zeros((height, width))
+    full[: rows * block, : cols * block] = np.kron(weights, np.ones((block, block)))
+    return _box_blur(full, block | 1)
+
+
+def _prepare(frame: np.ndarray) -> np.ndarray:
+    """The part of `frame` that carries a shift: its smooth part removed, then weighted by
+    structure."""
+    high_passed = _high_pass(frame)
+    weight = _structure_weight(high_passed)
+    return high_passed if weight is None else high_passed * weight
+
+
+def _correlate(
+    before: np.ndarray, after: np.ndarray, *, filtered: bool = True
+) -> tuple[float, float, float] | None:
     """The shared normalized-cross-correlation core -- mean-subtract,
     energy-normalize, FFT-correlate, find the peak, unwrap it to a
     (dx, dy) shift in `before`/`after`'s own pixel units. `None` if
@@ -281,8 +330,8 @@ def _correlate(before: np.ndarray, after: np.ndarray) -> tuple[float, float, flo
     duplicating it -- see that function's own docstring for why
     unwhitened, energy-normalized correlation is used at all."""
     height, width = before.shape
-    b = _high_pass(before)
-    a = _high_pass(after)
+    b = _prepare(before) if filtered else before.astype(np.float64)
+    a = _prepare(after) if filtered else after.astype(np.float64)
     b = b - b.mean()
     a = a - a.mean()
     energy_norm = np.sqrt(np.sum(b * b) * np.sum(a * a))
@@ -321,6 +370,7 @@ def _fallback_downsampled_match(
     min_score: float,
     *,
     full_res_offset: tuple[float, float] | None,
+    filtered: bool = True,
 ) -> TranslationOffset | None:
     """Retries the correlation at `_FALLBACK_DOWNSAMPLE_FACTOR`x reduced
     resolution -- see that constant's own docstring for the real incident
@@ -360,7 +410,7 @@ def _fallback_downsampled_match(
     # exact constant (confirmed empirically: even literal bit-for-bit
     # identical repeated blocks left ~1e-13 residual variance after
     # subtracting the block mean back out).
-    result = _correlate(down_before, down_after)
+    result = _correlate(down_before, down_after, filtered=filtered)
     if result is None:
         return None
     dx, dy, score = result
@@ -369,7 +419,9 @@ def _fallback_downsampled_match(
 
     validation_factor = _FALLBACK_VALIDATION_FACTOR
     validation_result = _correlate(
-        _box_downsample(before, validation_factor), _box_downsample(after, validation_factor)
+        _box_downsample(before, validation_factor),
+        _box_downsample(after, validation_factor),
+        filtered=filtered,
     )
     if validation_result is None:
         return None
@@ -407,6 +459,7 @@ def _measure_with_tier(
     after: np.ndarray,
     min_score: float,
     max_saturated_fraction: float,
+    filtered: bool = True,
 ) -> tuple[TranslationOffset | None, str]:
     """Shared implementation behind both `measure_translation_offset()` and
     `measure_translation_offset_with_tier()` -- one estimator, one code path.
@@ -443,7 +496,7 @@ def _measure_with_tier(
     # instead, applied once rather than per frequency bin. See
     # `_correlate`'s own docstring -- shared with the downsample fallback
     # below.
-    result = _correlate(before, after)
+    result = _correlate(before, after, filtered=filtered)
     if result is None:
         return None, "none"
     dx, dy, score = result
@@ -455,7 +508,9 @@ def _measure_with_tier(
         # whole-frame energy normalization at full resolution, even
         # though the shift is still clearly recoverable once that noise
         # is averaged down).
-        fallback = _fallback_downsampled_match(before, after, min_score, full_res_offset=(dx, dy))
+        fallback = _fallback_downsampled_match(
+            before, after, min_score, full_res_offset=(dx, dy), filtered=filtered
+        )
         return fallback, ("fallback_x8" if fallback is not None else "none")
 
     # The peak position wraps around at the frame edges (a shift of -1
@@ -472,8 +527,13 @@ def measure_translation_offset_with_tier(
     *,
     min_score: float = _DEFAULT_MIN_SCORE,
     max_saturated_fraction: float = _DEFAULT_MAX_SATURATED_FRACTION,
+    filtered: bool = True,
 ) -> tuple[TranslationOffset | None, str]:
-    """Diagnostic variant of `measure_translation_offset()` that also
+    """`filtered=False`: the plain mean-subtracted correlation, without removing the smooth part
+    or weighting by structure -- for telling that two frames of a smooth, featureless view are
+    the same (nothing in them can show a shift, but nothing moved either).
+
+    Diagnostic variant of `measure_translation_offset()` that also
     reports which internal tier produced the result -- `"full_res"`,
     `"fallback_x8"`, or `"none"` today. For tooling
     (`scripts/translation_estimator_benchmark.py`) and tests that need to
@@ -482,7 +542,7 @@ def measure_translation_offset_with_tier(
     itself -- the tier is diagnostic metadata about the ONE estimator's own
     internal strategy selection, not a second, competing estimator. See
     `measure_translation_offset()`'s own docstring for the algorithm."""
-    return _measure_with_tier(before, after, min_score, max_saturated_fraction)
+    return _measure_with_tier(before, after, min_score, max_saturated_fraction, filtered)
 
 
 def measure_translation_offset(
