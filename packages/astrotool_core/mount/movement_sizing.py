@@ -34,6 +34,9 @@ SIDEREAL_ARCSEC_PER_S = 15.041
 #: alias limit (half the frame) and is never accepted as-is.
 _ALIAS_FRACTION = 0.45
 #: Per-retry scale limits, so one noisy measurement cannot swing the move wildly.
+#: Never accept an overshoot beyond this share of the frame: before/after overlap is lost (the
+#: operator's 25 % target did not overlap enough for the terrestrial correlation).
+_OVERSHOOT_ACCEPT_CAP = 0.20
 _MIN_SCALE = 0.25
 _MAX_SCALE = 4.0
 
@@ -89,6 +92,12 @@ class SizingPolicy:
     band_low: float = math.nan
     band_high: float = math.nan
     wide_min_fraction: float = math.nan
+    #: A measured move up to this share of the frame is accepted even above the band: an
+    #: overshoot that still overlaps the before frame measures fine, and shrinking it makes the
+    #: retry small enough for the mount's backlash to eat. Field bundle d20ee075 (2026-12-02):
+    #: the Main saw 19 % on the first move (band 10-15 %), the retry shrank to 118 arcsec, moved
+    #: ~12 px and the Main was lost. 1.6x the target, at most 20 %.
+    overshoot_accept: float = math.nan
     max_duration_ms: int = 3000
     min_duration_ms: int = 200
     max_attempts: int = 4
@@ -98,6 +107,7 @@ class SizingPolicy:
             "band_low": 0.8 * self.target_fraction,
             "band_high": 1.2 * self.target_fraction,
             "wide_min_fraction": 0.4 * self.target_fraction,
+            "overshoot_accept": min(1.6 * self.target_fraction, _OVERSHOOT_ACCEPT_CAP),
         }
         for name, value in derived.items():
             if math.isnan(getattr(self, name)):
@@ -196,7 +206,7 @@ def decide_next(
     rescale by target/measured (bounded per step) and retry, within the
     duration window and a bounded attempt count.
     """
-    if policy.band_low <= fraction <= policy.band_high:
+    if policy.band_low <= fraction <= max(policy.band_high, policy.overshoot_accept):
         return StepDecision(StepAction.ACCEPT, current_ms)
     scale = policy.target_fraction / max(fraction, 1e-6)
     scale = max(_MIN_SCALE, min(_MAX_SCALE, scale))

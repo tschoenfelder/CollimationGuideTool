@@ -156,7 +156,10 @@ class CaptureJob:
 #: Operator (2026-11-24, bundle 178e61fd): the Main (3840 px wide) failed "image not stable"
 #: at a fixed 3 px tolerance; each camera may also move up to 0.2% of its frame width
 #: (~8 px on the Main, ~4 px on the guide) between stability samples.
-STABILITY_TOLERANCE_FRAME_FRACTION = 0.002
+#: Bundle d20ee075 (2026-12-02): the Main jittered 7.2 px at rest and read 8.5 px unstable after
+#: a short move (a tripod/wind wobble well inside what a 400 px move can tolerate): 0.4%
+#: (~15 px on the Main, ~8 px on the guide).
+STABILITY_TOLERANCE_FRAME_FRACTION = 0.004
 
 
 def fresh_frame_timeout_s(

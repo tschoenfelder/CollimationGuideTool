@@ -282,3 +282,28 @@ class TestSymmetryAndCameraCount:
 
         assert plan.status is SizingStatus.NO_OPTICS
         assert plan.duration_ms == 1000
+
+
+class TestOvershootThatStillMeasures:
+    """Field bundle d20ee075 (2026-12-02): the Main saw 19 % of its frame on the first move
+    (default target 12.5 %, band 10-15 %). Shrinking that move left a retry the Dec backlash
+    ate (~12 px), and the Main was lost."""
+
+    def test_a_moderate_overshoot_is_accepted_at_the_default_target(self) -> None:
+        policy = SizingPolicy(center_rate_x=20.0)
+
+        decision = decide_next(1516, 0.192, policy, attempt=1)
+
+        assert decision.action is StepAction.ACCEPT
+        assert decision.duration_ms == 1516
+
+    def test_a_large_overshoot_is_still_rescaled(self) -> None:
+        policy = SizingPolicy(center_rate_x=20.0)
+
+        decision = decide_next(1516, 0.26, policy, attempt=1)
+
+        assert decision.action is StepAction.RETRY
+        assert decision.duration_ms < 1516
+
+    def test_the_acceptance_never_exceeds_twenty_percent_of_the_frame(self) -> None:
+        assert SizingPolicy(center_rate_x=20.0, target_fraction=0.25).overshoot_accept == 0.2

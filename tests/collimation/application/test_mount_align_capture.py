@@ -412,3 +412,11 @@ def test_fresh_frame_budget_covers_a_full_capture_cycle() -> None:
     assert slow_cycle == DEFAULT_FRESH_FRAME_BUDGET.timeout_s(1.2)
     assert slow_cycle > floor
     assert fresh_frame_timeout_s(None, (24.0, 100)) == floor
+
+
+def test_the_main_stability_tolerance_covers_its_measured_rest_jitter() -> None:
+    """Field bundle d20ee075 (2026-12-02): the 3840 px Main moved 7.2 px between consecutive
+    frames at rest and 8.5 px after a short move -- both are a wobble, not motion."""
+    from collimation_tool.application.mount_align_capture import STABILITY_TOLERANCE_FRAME_FRACTION
+
+    assert STABILITY_TOLERANCE_FRAME_FRACTION * 3840 > 8.54
