@@ -166,6 +166,16 @@ def _moves(rig: _PhysicsRig, axis: MountAxis | None = None) -> list[float]:
     return [d for a, _dr, d in rig.mount.angular_log if axis is None or a is axis]
 
 
+def _forward_moves(rig: _PhysicsRig, axis: MountAxis) -> list[float]:
+    """The sized moves of `axis` in its positive direction: the probes and the measured steps,
+    without the corrective returns that undo a discarded probe (those go negative)."""
+    return [
+        d
+        for a, direction, d in rig.mount.angular_log
+        if a is axis and direction is AxisDirection.POSITIVE
+    ]
+
+
 class TestSizedCalibration:
     def test_the_first_pulse_is_sized_from_the_smallest_fov_not_a_fixed_pulse(
         self, qapp: object
@@ -258,7 +268,7 @@ class TestAdaptiveResizing:
 
         _run(panel)
 
-        first_axis = _moves(rig, MountAxis.AXIS2)  # Dec is calibrated first
+        first_axis = _forward_moves(rig, MountAxis.AXIS2)  # Dec is calibrated first
         assert abs(first_axis[0] - 150.0) < 1.0
         assert first_axis[1] > 1.8 * first_axis[0]  # grown after the undershoot
         matrix = panel.calibration_for("left")
@@ -274,12 +284,27 @@ class TestAdaptiveResizing:
 
         _run(panel)
 
-        first_axis = _moves(rig, MountAxis.AXIS2)  # Dec is calibrated first
+        first_axis = _forward_moves(rig, MountAxis.AXIS2)  # Dec is calibrated first
         assert first_axis[1] < 0.8 * first_axis[0]
         matrix = panel.calibration_for("left")
         assert matrix is not None
         fraction = abs(matrix.response_for(MountAxis.AXIS1, AxisDirection.POSITIVE).dx_px) / 200
         assert 0.20 <= fraction <= 0.30
+        panel.stop()
+
+    def test_a_discarded_probe_is_undone_before_the_retry_starts(self, qapp: object) -> None:
+        """Field bundle c427741c: retries piled up (182+729+957 arcsec out) until the scene had
+        left the camera's view. The probe's move is returned before the next try."""
+        rig = _PhysicsRig(FakeAngularMountAdapter(), {"left": 12.0, "right": 12.0})
+        panel = _panel(rig)
+
+        _run(panel)
+
+        log = [(a, d, arcsec) for a, d, arcsec in rig.mount.angular_log if a is MountAxis.AXIS2]
+        assert log[0][1] is AxisDirection.POSITIVE
+        assert log[1][1] is AxisDirection.NEGATIVE  # the undo comes before the retry
+        assert log[1][2] == pytest.approx(log[0][2], abs=1.0)
+        assert log[2][1] is AxisDirection.POSITIVE
         panel.stop()
 
     def test_discarded_probe_moves_do_not_leave_the_mount_displaced(self, qapp: object) -> None:
@@ -298,8 +323,8 @@ class TestAdaptiveResizing:
 
         _run(panel)
 
-        first = _moves(rig, MountAxis.AXIS2)  # Dec is calibrated first
-        second = _moves(rig, MountAxis.AXIS1)
+        first = _forward_moves(rig, MountAxis.AXIS2)  # Dec is calibrated first
+        second = _forward_moves(rig, MountAxis.AXIS1)
         accepted_first = first[1]  # first retry after the undershoot
         assert abs(second[0] - accepted_first) <= 1.0  # no repeat of the undershoot
         panel.stop()

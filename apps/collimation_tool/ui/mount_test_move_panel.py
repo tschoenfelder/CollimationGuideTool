@@ -1772,8 +1772,10 @@ class MountTestMovePanel(QWidget):
             exclude_no_motion=self._exclude_camera_no_motion,
             exclude_bounded=self._exclude_camera_bounded,
         ):
-            # issue #46: probe discarded, resized, re-queued
+            # issue #46: probe discarded, resized, re-queued -- after undoing its move, so the
+            # retry starts from the original view (field bundle c427741c)
             self._calibration_queue.insert(0, step)
+            self._calibration_queue[0:0] = self._sizing.undo_probe(step)
             self._start_next_calibration_step()
             return
         for key, response in responses.items():

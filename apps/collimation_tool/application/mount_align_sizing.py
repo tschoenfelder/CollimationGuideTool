@@ -520,6 +520,27 @@ class CalibrationSizing:
                 self.axis_arcsec[second] = self.axis_arcsec[step.axis]
         return False
 
+    def undo_probe(self, step: CalibrationStep) -> list[CalibrationStep]:
+        """Unmeasured RETURN pulses that bring the axis back to where it started right after a
+        discarded probe. Field bundle c427741c (2026-12-02): the retries of a too-small first
+        probe each started from the previous probe's end (182 + 729 + 957 + 957 arcsec out), so
+        the scene had left the camera's view before the measured steps began. Returning before
+        every retry keeps the whole sizing inside the start view."""
+        policy = self.policy
+        if policy is None:
+            return []
+        axis = step.axis
+        direction, remaining = self.net_return(axis)
+        chunks = self.return_chunks(remaining, policy.max_duration_ms)
+        if remaining > 0 and not chunks:
+            self.log.append(
+                {"event": "return_skipped", "axis": axis.name, "duration_ms": remaining}
+            )
+        return [
+            CalibrationStep(axis, direction, CalibrationStepRole.RETURN, duration_ms=chunk)
+            for chunk in chunks
+        ]
+
     def axis_group_followups(
         self,
         step: CalibrationStep,
