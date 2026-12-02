@@ -47,6 +47,8 @@ NO_SHARPNESS_PEAK = "no_sharpness_peak"
 #: A measurement below this confidence (too few tiles with real detail) says nothing about
 #: where focus is: a search of such measurements only is flat whatever their values do.
 _LOW_CONFIDENCE = 0.5
+#: How long a recovery move waits for a stopped move to end before it commands the return.
+_RECOVERY_IDLE_WAIT_S = 0.5
 #: A sweep needs a best sample at least this many times the median to call it a peak.
 _PEAK_OVER_MEDIAN = 1.5
 
@@ -386,11 +388,14 @@ class BoundedFocusSearcher:
         *,
         step: int,
     ) -> BoundedSearchResult:
-        """Measure every `step` positions across the whole bounded range, lowest first (one
-        direction, one backlash), and go to the sharpest. SUCCESS only when that sample is a
-        clear peak (`_PEAK_OVER_MEDIAN` times the median); otherwise the focuser returns to
-        where it started and the result is INSUFFICIENT_EVIDENCE / `NO_SHARPNESS_PEAK`. For a
-        start so far from focus that the bounded search sees a flat curve."""
+        """Measure every `step` positions from the bottom of the bounded range upwards and go
+        to the sharpest. It stops as soon as it is past a clear peak (field bundle a0cdf473: it
+        went on to the far end of the range), and when the sharpest sample is the lowest one
+        (the peak lies beyond the range) it goes on downwards until the curve turns over.
+        SUCCESS only for a clear peak (`_PEAK_OVER_MEDIAN` times the median); otherwise the
+        focuser returns to where it started: INSUFFICIENT_EVIDENCE / `NO_SHARPNESS_PEAK`. A
+        Stop or cancel goes to the sharpest position seen if it was a clear peak, else back to
+        the start. For a start so far from focus that the bounded search sees a flat curve."""
         self._cancel_check = cancel_check
         self._settle_timeout_logged = False
         if not self._focuser.is_available:
@@ -408,31 +413,92 @@ class BoundedFocusSearcher:
             best_position=start_position, current_pos=start_position, step=step,
         )
         try:
-            for position in range(bounds.allowed_min, bounds.allowed_max + 1, step):
-                if cancel_check is not None and cancel_check():
-                    raise _SearchAbort(AutofocusStatus.CANCELLED, start_position)
-                run.current_pos = self._move_to(run, position)
-                sample = self._measure_at(run, measure, run.current_pos)
-                if sample is not None and sample.value > run.best_value:
-                    run.best_value, run.best_position = sample.value, run.current_pos
-            values = sorted(point.value for point in run.samples if point.valid)
-            if not values:
-                self._move_to(run, start_position)
-                return self._make_result(run, AutofocusStatus.NO_USABLE_EVIDENCE, None)
-            median = values[len(values) // 2]
-            if run.best_value < _PEAK_OVER_MEDIAN * median:
-                run.best_position = start_position
-                self._move_to(run, start_position)
-                return self._make_result(
-                    run, AutofocusStatus.INSUFFICIENT_EVIDENCE, None,
-                    failure_reason=NO_SHARPNESS_PEAK,
-                )
-            self._move_to(run, run.best_position)
-            return self._make_result(run, AutofocusStatus.SUCCESS, run.best_value)
+            self._sweep_up(run, measure, cancel_check, step)
+            if self._sweep_peak_at_lowest(run):
+                self._sweep_down(run, measure, cancel_check, step)
         except _SearchAbort as abort:
             if abort.status is not AutofocusStatus.MOVE_REJECTED and not abort.stay:
-                self._safe_return_to(run, start_position)
+                target = run.best_position if self._clear_peak(run) else start_position
+                self._safe_return_to(run, target)
+                run.best_position = target
             return self._make_result(run, abort.status, None, failure_reason=abort.reason)
+        if not self._clear_peak(run):
+            run.best_position = start_position
+            self._move_to(run, start_position)
+            status = (
+                AutofocusStatus.NO_USABLE_EVIDENCE
+                if not any(point.valid for point in run.samples)
+                else AutofocusStatus.INSUFFICIENT_EVIDENCE
+            )
+            reason = None if status is AutofocusStatus.NO_USABLE_EVIDENCE else NO_SHARPNESS_PEAK
+            return self._make_result(run, status, None, failure_reason=reason)
+        self._move_to(run, run.best_position)
+        return self._make_result(run, AutofocusStatus.SUCCESS, run.best_value)
+
+    def _sweep_sample(self, run: _Run, measure: FocusMeasurer, position: int) -> None:
+        run.current_pos = self._move_to(run, position)
+        sample = self._measure_at(run, measure, run.current_pos)
+        if sample is not None and sample.value > run.best_value:
+            run.best_value, run.best_position = sample.value, run.current_pos
+
+    def _sweep_up(
+        self, run: _Run, measure: FocusMeasurer, cancel_check: Callable[[], bool] | None,
+        step: int,
+    ) -> None:
+        for position in range(run.bounds.allowed_min, run.bounds.allowed_max + 1, step):
+            if cancel_check is not None and cancel_check():
+                raise _SearchAbort(AutofocusStatus.CANCELLED, run.best_position)
+            self._sweep_sample(run, measure, position)
+            if self._passed_peak(run):
+                return
+
+    def _sweep_peak_at_lowest(self, run: _Run) -> bool:
+        """The sharpest sample is the lowest one measured and the curve falls from it: the
+        peak lies at or below the bottom of the range."""
+        valid = [point for point in run.samples if point.valid]
+        return (
+            len(valid) >= 3
+            and run.best_position == min(point.position for point in valid)
+            and run.best_position > self._device_min_position
+            and self._clear_peak(run)
+        )
+
+    def _sweep_down(
+        self, run: _Run, measure: FocusMeasurer, cancel_check: Callable[[], bool] | None,
+        step: int,
+    ) -> None:
+        """Continue below the range while the curve rises, until two samples in a row are no
+        sharper than the best (the peak is then bracketed) or the device minimum is reached."""
+        lowest = min(point.position for point in run.samples if point.valid)
+        declines = 0
+        position = lowest - step
+        while position >= self._device_min_position and declines < 2:
+            if cancel_check is not None and cancel_check():
+                raise _SearchAbort(AutofocusStatus.CANCELLED, run.best_position)
+            before = run.best_value
+            # Below the range it was asked for: the bounds follow (never below the device).
+            run.bounds = FocuserSearchBounds(
+                allowed_min=max(self._device_min_position, position),
+                allowed_max=run.bounds.allowed_max,
+            )
+            self._sweep_sample(run, measure, position)
+            declines = 0 if run.best_value > before else declines + 1
+            position -= step
+
+    def _clear_peak(self, run: _Run) -> bool:
+        values = sorted(point.value for point in run.samples if point.valid)
+        return bool(values) and run.best_value >= _PEAK_OVER_MEDIAN * values[len(values) // 2]
+
+    def _passed_peak(self, run: _Run) -> bool:
+        """A clear peak, and the last two samples (both above it) are below half of it."""
+        valid = [point for point in run.samples if point.valid]
+        if len(valid) < 4 or not self._clear_peak(run):
+            return False
+        last_two = valid[-2:]
+        return all(
+            point.position > run.best_position and point.value < 0.5 * run.best_value
+            for point in last_two
+        )
 
     def _probe(self, run: _Run, measure: FocusMeasurer) -> int:
         """Tests both directions once from the start; returns +1/-1 (that
@@ -538,10 +604,23 @@ class BoundedFocusSearcher:
         return clamped
 
     def _safe_return_to(self, run: _Run, position: int) -> None:
-        """Best-effort recovery move -- swallows a further rejection
-        rather than letting a recovery attempt itself raise."""
-        with contextlib.suppress(_SearchAbort):
-            self._move_to(run, position)
+        """Best-effort recovery move -- swallows a further rejection rather than letting a
+        recovery attempt itself raise. It runs after a cancel, so it ignores the cancel
+        request (which would end the very move that recovers), ends a move still in flight
+        first (a focuser may refuse a new target while moving -- field bundle a0cdf473: after
+        Cancel the focuser stayed where it was) and does not wait for the arrival."""
+        previous, self._cancel_check = self._cancel_check, None
+        try:
+            if self._focuser.is_moving():
+                with contextlib.suppress(Exception):
+                    self._focuser.stop()
+                deadline = self._now() + _RECOVERY_IDLE_WAIT_S
+                while self._focuser.is_moving() and self._now() < deadline:
+                    self._sleep(self._move_poll_interval_s)
+            with contextlib.suppress(Exception):
+                self._focuser.move_absolute(run.bounds.clamp(position))
+        finally:
+            self._cancel_check = previous
 
     def _measure_at(
         self, run: _Run, measure: FocusMeasurer, position: int
