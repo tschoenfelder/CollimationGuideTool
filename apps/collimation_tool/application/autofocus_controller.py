@@ -107,6 +107,11 @@ SATURATED_AT_MIN_EXPOSURE = "saturated_at_min_exposure"
 DEFAULT_MAX_ACQUISITION_EXPOSURE_STEPS = 12
 
 
+#: How often the exposure may be lowered (halved) for a clipped scene, original included: 2 s ->
+#: ~16 ms. Field bundles faab19ec / 238537f7 (2026-12-02, lamps at night, gain 100): three attempts
+#: (2 s -> 0.5 s) were not enough, the run ended clipped / on a one-sided saturated curve.
+DEFAULT_MAX_EXPOSURE_ATTEMPTS = 8
+
 #: Terrestrial autofocus whose bounded search sees a flat curve (far from focus, or no detail)
 #: sweeps this wide, in steps of `DEFAULT_WIDE_STEP`, before it gives up.
 DEFAULT_WIDE_SPAN = 8000
@@ -199,7 +204,7 @@ class AutofocusController:
         camera_label: str = "unknown",
         focuser_label: str = "unknown",
         exposure_control: ExposureControl | None = None,
-        max_exposure_attempts: int = 3,
+        max_exposure_attempts: int = DEFAULT_MAX_EXPOSURE_ATTEMPTS,
         tracker_max_shift_px: float = 40.0,
         clock: Clock | None = None,
         exposure_hint: Callable[[], float | None] | None = None,
@@ -315,28 +320,21 @@ class AutofocusController:
                 if self._acquisition_cancelled:
                     override = (AutofocusStatus.CANCELLED, None)
                     break
-                if (
-                    control is None
-                    or not self._wants_exposure_retry(mode, search_result)
-                    or search_result.status is AutofocusStatus.CANCELLED
-                    # Issue #58: the acquisition step-down does not use up the retries.
-                    or len(attempts) - self._acquisition_steps >= self._max_exposure_attempts
-                ):
+                if control is None or not self._wants_exposure_retry(mode, search_result):
+                    break
+                if len(attempts) - self._acquisition_steps >= self._max_exposure_attempts:
+                    override = _saturated_at_cap(artificial)
                     break
                 # Saturated (artificial star) / clipping-dominated (terrestrial) at or on the
                 # way to focus: lower the exposure, return to the original P0 (so the
                 # +-envelope is unchanged) and search again below full scale.
                 lowered = self._lower_exposure(control, attempts, cancel_event)
                 if lowered is not None:
-                    if lowered == "cancelled":
-                        override = (AutofocusStatus.CANCELLED, None)
-                    elif artificial:
-                        override = (AutofocusStatus.NO_USABLE_EVIDENCE, SATURATED_AT_MIN_EXPOSURE)
+                    override = _lowering_override(lowered, artificial)
                     break
                 self._return_to(search_result.start_position)
             if override is None and terrestrial:
-                search_result = self._widen_if_flat(search_result, cancel_check)
-                override = self._clipped_override(search_result)
+                search_result, override = self._finish_terrestrial(search_result, cancel_check)
         finally:
             # Review 2 #5: restore whenever a lowering was ISSUED -- the camera may apply it
             # later (queued to the UI thread), so reading the value back can still show the
@@ -388,6 +386,13 @@ class AutofocusController:
             exposure_attempts=tuple(attempts),
             target_candidates=candidates if artificial else 0,
         )
+
+    def _finish_terrestrial(
+        self, search_result: BoundedSearchResult, cancel_check: Callable[[], bool] | None
+    ) -> tuple[BoundedSearchResult, tuple[AutofocusStatus, str | None] | None]:
+        """Widen a flat curve, then refuse a curve the clipped highlights drew."""
+        widened = self._widen_if_flat(search_result, cancel_check)
+        return widened, self._clipped_override(widened)
 
     def _clipped_override(
         self, search_result: BoundedSearchResult
@@ -465,6 +470,8 @@ class AutofocusController:
     ) -> bool:
         """Saturated (artificial star) / clipping-dominated (terrestrial) search -> lower the
         exposure and search again (unchanged rule, extracted from `run` for issue #58)."""
+        if search_result.status is AutofocusStatus.CANCELLED:
+            return False
         if mode is AutofocusMode.ARTIFICIAL_STAR:
             return any(point.reason == "saturated" for point in search_result.samples)
         # Review 2 #1: only a search that drew a curve can have been drawn by
@@ -679,6 +686,23 @@ class AutofocusController:
                 return
             if self._lower_exposure(control, attempts, cancel_event) is not None:
                 return
+
+
+def _lowering_override(
+    lowered: str, artificial: bool
+) -> tuple[AutofocusStatus, str | None] | None:
+    """Why an exposure step-down did not apply: a Stop, or the camera's minimum exposure."""
+    if lowered == "cancelled":
+        return (AutofocusStatus.CANCELLED, None)
+    return _saturated_at_cap(artificial)
+
+
+def _saturated_at_cap(artificial: bool) -> tuple[AutofocusStatus, str | None] | None:
+    """The retries ran out with an artificial star still saturated on the curve. Field bundle
+    238537f7 (2026-12-02): the unsaturated side was reported as ALREADY_FOCUSED. A curve with a
+    saturated side proves nothing. (Issue #58: the acquisition step-down does not use up the
+    retries.)"""
+    return (AutofocusStatus.NO_USABLE_EVIDENCE, SATURATED_AT_MIN_EXPOSURE) if artificial else None
 
 
 def _clipped_target(tracker: StarTargetTracker, measurement: TrackedStarMeasurement) -> bool:
