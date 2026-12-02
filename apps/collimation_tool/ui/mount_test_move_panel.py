@@ -1503,6 +1503,9 @@ class MountTestMovePanel(QWidget):
             self._finish_calibration()
             self._update_buttons_enabled()
             return
+        takeup = self._sizing.takeup_for(self._calibration_queue[0])
+        if takeup is not None:
+            self._calibration_queue.insert(0, takeup)
         step = self._calibration_queue[0]
         mode = self._target_mode()
         duration_ms = self._sizing.step_duration_ms(step)
