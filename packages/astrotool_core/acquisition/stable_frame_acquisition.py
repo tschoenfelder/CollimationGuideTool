@@ -171,8 +171,9 @@ def acquire_stable_frame(
         if exposure_start >= reference_monotonic:
             return FrameAcquisitionResult(FrameAcquisitionStatus.OK, frame, longest)
         # Field bundle a2dc7fae (2026-11-23): every frame was rejected although the cycle is short.
-        # Log each rejection's own timing so the next bundle shows which clock or stamp is off.
-        _log.warning(
+        # Each rejection's own timing (DEBUG: one line per frame flooded the application log; the
+        # "wait ended" line below says how a failed wait ended).
+        _log.debug(
             "fresh-frame reject: exposure_start=%.3f reference=%.3f behind_by=%.3f s "
             "(captured_at=%.3f exposure=%.4f s)",
             exposure_start,

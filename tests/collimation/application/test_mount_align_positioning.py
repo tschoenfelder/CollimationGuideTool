@@ -243,12 +243,12 @@ def test_every_move_is_one_submitted_sequence() -> None:
 
 
 def test_a_fixed_angle_nudge_ignores_calibration_and_the_frame_cap() -> None:
-    """Operator request 2026-11-18: angular RA/Dec steps are fixed angles (1/5/20 degrees)."""
-    twenty = nudge_angle_arcsec(MountAlignmentSettings(), MovementSize.LARGE)
-    assert twenty == 72000.0
-    plan = _nudge(matrix=_matrix(0.1), fixed_arcsec=twenty)  # cap here is 600"
+    """Operator request 2026-11-18: angular RA/Dec steps are fixed angles (1/5/25 degrees)."""
+    large = nudge_angle_arcsec(MountAlignmentSettings(), MovementSize.LARGE)
+    assert large == 90000.0
+    plan = _nudge(matrix=_matrix(0.1), fixed_arcsec=large)  # cap here is 600"
     assert plan.move is not None and not plan.move.clamped
-    assert plan.move.arcsec == twenty
+    assert plan.move.arcsec == large
 
 
 def test_a_fixed_angle_below_the_mount_floor_is_refused() -> None:

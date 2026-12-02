@@ -780,10 +780,9 @@ class MountTestMovePanel(QWidget):
             self._size_group.addButton(button)
             self._size_buttons[size] = button
             size_row.addWidget(button)
-        # Field report b977fe85: the size now sizes the RA/Dec nudges too, and Large is the
-        # half-window nudge every click made before -- so Large is the default (the screen-move
-        # pad's former Small default only ever applied after a calibration).
-        self._size_buttons[MovementSize.LARGE].setChecked(True)
+        # Operator (2026-12-02): after program start the move size is 5 degrees (Medium), not the
+        # large step.
+        self._size_buttons[MovementSize.MEDIUM].setChecked(True)
         #: S6.6b: per camera, the screen directions the mount's smallest angular move forbids at
         #: the selected size -> the reason (button disabled, reason as its tooltip).
         self._screen_move_refusals: dict[str, dict[ScreenDirection, str]] = {}

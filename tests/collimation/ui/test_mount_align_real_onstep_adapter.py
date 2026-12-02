@@ -185,7 +185,12 @@ class _Rig:
     def sizes_arcsec(self) -> list[float]:
         return [abs(offset) * 3600.0 for _axis, offset in self.client.axis_move_calls]
 
-    def panel(self, *, tracking_enforcer: TrackingEnforcer | None = None) -> MountTestMovePanel:
+    def panel(
+        self,
+        *,
+        tracking_enforcer: TrackingEnforcer | None = None,
+        size: MovementSize | None = MovementSize.LARGE,
+    ) -> MountTestMovePanel:
         cameras = list(self.cameras.values())
         panel = MountTestMovePanel(
             self.mount,
@@ -205,6 +210,8 @@ class _Rig:
             runner=MountTestMoveRunner(clock=self.runner_clock),
         )
         panel._connect_button.setChecked(True)
+        if size is not None:  # most tests here were written for Large steps
+            panel._size_buttons[size].setChecked(True)
         return panel
 
 

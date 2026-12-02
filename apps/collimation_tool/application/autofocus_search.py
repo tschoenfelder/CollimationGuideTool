@@ -39,6 +39,17 @@ from astrotool_core.timing import SYSTEM_CLOCK, Clock
 
 _log = logging.getLogger(__name__)
 
+#: `failure_reason` of a search whose neighbours all read the same as its start (see
+#: `report_flat`).
+FLAT_CURVE = "flat_curve"
+#: `failure_reason` of a sweep without a clear sharpness peak anywhere in its range.
+NO_SHARPNESS_PEAK = "no_sharpness_peak"
+#: A measurement below this confidence (too few tiles with real detail) says nothing about
+#: where focus is: a search of such measurements only is flat whatever their values do.
+_LOW_CONFIDENCE = 0.5
+#: A sweep needs a best sample at least this many times the median to call it a peak.
+_PEAK_OVER_MEDIAN = 1.5
+
 
 class AutofocusStatus(Enum):
     """Issue #33's own "Result / confidence semantics" list. Not every
@@ -185,7 +196,13 @@ class BoundedFocusSearcher:
         clock: Clock | None = None,
         allow_invalid_samples: bool = False,
         require_improvement: bool = False,
+        report_flat: bool = False,
     ) -> None:
+        #: Field bundle 7d5dcae3 (2026-12-02): on a scene with no detail at this focus (far
+        #: defocused, or empty) every position reads the same and "nothing improved" was
+        #: reported as SUCCESS. With this, a start whose probes all read like it (within
+        #: twice `improvement_fraction`) is INSUFFICIENT_EVIDENCE / `FLAT_CURVE` instead.
+        self._report_flat = report_flat
         self._allow_invalid = allow_invalid_samples
         self._require_improvement = require_improvement
         self._focuser = focuser
@@ -291,6 +308,12 @@ class BoundedFocusSearcher:
                 self._move_to(run, run.start_position)
                 return self._make_result(run, AutofocusStatus.INCONSISTENT_CURVE, final_value)
 
+        if self._report_flat and self._lacks_detail(run):
+            self._move_to(run, run.start_position)
+            return self._make_result(
+                run, AutofocusStatus.INSUFFICIENT_EVIDENCE, final_value,
+                failure_reason=FLAT_CURVE,
+            )
         status = AutofocusStatus.SUCCESS
         if (
             run.best_position in (run.bounds.allowed_min, run.bounds.allowed_max)
@@ -332,7 +355,84 @@ class BoundedFocusSearcher:
             if self._better(run.start_value, final_value):
                 return self._make_result(run, AutofocusStatus.INCONSISTENT_CURVE, final_value)
             return self._make_result(run, AutofocusStatus.ALREADY_FOCUSED, final_value)
+        if self._report_flat and self._is_flat(run):
+            return self._make_result(
+                run, AutofocusStatus.INSUFFICIENT_EVIDENCE, final_value, failure_reason=FLAT_CURVE
+            )
         return self._make_result(run, AutofocusStatus.SUCCESS, final_value)
+
+    def _is_flat(self, run: _Run) -> bool:
+        """Every measured position reads like the start (nothing better, nothing worse), or
+        none of them had enough real detail to tell."""
+        tolerance = 2.0 * self._improvement_fraction
+        valid = [sample for sample in run.samples if sample.valid]
+        reference = run.start_value
+        if len(valid) < 2:
+            return False
+        if self._lacks_detail(run):
+            return True
+        return all(abs(s.value - reference) <= tolerance * abs(reference) for s in valid)
+
+    @staticmethod
+    def _lacks_detail(run: _Run) -> bool:
+        """No measurement of the run had enough real detail to tell where focus is."""
+        valid = [sample for sample in run.samples if sample.valid]
+        return len(valid) >= 2 and all(sample.confidence < _LOW_CONFIDENCE for sample in valid)
+
+    def sweep(
+        self,
+        measure: FocusMeasurer,
+        cancel_check: Callable[[], bool] | None = None,
+        *,
+        step: int,
+    ) -> BoundedSearchResult:
+        """Measure every `step` positions across the whole bounded range, lowest first (one
+        direction, one backlash), and go to the sharpest. SUCCESS only when that sample is a
+        clear peak (`_PEAK_OVER_MEDIAN` times the median); otherwise the focuser returns to
+        where it started and the result is INSUFFICIENT_EVIDENCE / `NO_SHARPNESS_PEAK`. For a
+        start so far from focus that the bounded search sees a flat curve."""
+        self._cancel_check = cancel_check
+        self._settle_timeout_logged = False
+        if not self._focuser.is_available:
+            return BoundedSearchResult(
+                status=AutofocusStatus.FOCUSER_UNAVAILABLE,
+                start_position=0, best_position=None, search_min=None, search_max=None,
+            )
+        start_position = self._focuser.get_position()
+        bounds = compute_search_bounds(
+            start_position, self._focuser.get_max_position(),
+            device_min_position=self._device_min_position, envelope_steps=self._envelope_steps,
+        )
+        run = _Run(
+            start_position=start_position, bounds=bounds, best_value=float("-inf"),
+            best_position=start_position, current_pos=start_position, step=step,
+        )
+        try:
+            for position in range(bounds.allowed_min, bounds.allowed_max + 1, step):
+                if cancel_check is not None and cancel_check():
+                    raise _SearchAbort(AutofocusStatus.CANCELLED, start_position)
+                run.current_pos = self._move_to(run, position)
+                sample = self._measure_at(run, measure, run.current_pos)
+                if sample is not None and sample.value > run.best_value:
+                    run.best_value, run.best_position = sample.value, run.current_pos
+            values = sorted(point.value for point in run.samples if point.valid)
+            if not values:
+                self._move_to(run, start_position)
+                return self._make_result(run, AutofocusStatus.NO_USABLE_EVIDENCE, None)
+            median = values[len(values) // 2]
+            if run.best_value < _PEAK_OVER_MEDIAN * median:
+                run.best_position = start_position
+                self._move_to(run, start_position)
+                return self._make_result(
+                    run, AutofocusStatus.INSUFFICIENT_EVIDENCE, None,
+                    failure_reason=NO_SHARPNESS_PEAK,
+                )
+            self._move_to(run, run.best_position)
+            return self._make_result(run, AutofocusStatus.SUCCESS, run.best_value)
+        except _SearchAbort as abort:
+            if abort.status is not AutofocusStatus.MOVE_REJECTED and not abort.stay:
+                self._safe_return_to(run, start_position)
+            return self._make_result(run, abort.status, None, failure_reason=abort.reason)
 
     def _probe(self, run: _Run, measure: FocusMeasurer) -> int:
         """Tests both directions once from the start; returns +1/-1 (that

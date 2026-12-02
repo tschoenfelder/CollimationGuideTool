@@ -35,6 +35,7 @@ from astrotool_core.mount.operating_mode import OperatingMode, TrackingEnforcer
 from astrotool_core.testing.fake_mount import FakeAngularMountAdapter
 from astrotool_core.testing.fake_mount_park import FakeMountPark
 from astrotool_core.timing import FakeClock
+from collimation_tool.application.mount_align_plan import MovementSize
 from collimation_tool.ui.mount_test_move_panel import MountTestMovePanel
 from collimation_tool.ui.mount_test_move_runner import MountTestMoveRunner
 
@@ -138,6 +139,7 @@ def _panel(
         runner=MountTestMoveRunner(clock=FakeClock()),
     )
     panel._connect_button.setChecked(True)
+    panel._size_buttons[MovementSize.LARGE].setChecked(True)  # these tests are about Large steps
     return panel
 
 
