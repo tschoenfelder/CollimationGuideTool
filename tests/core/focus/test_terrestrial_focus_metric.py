@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from astrotool_core.focus.terrestrial_focus_metric import measure_terrestrial_focus
+from astrotool_core.focus.terrestrial_focus_metric import (
+    analyze_terrestrial_focus,
+    measure_terrestrial_focus,
+)
 
 _SHAPE = (128, 128)
 _TILE = 32
@@ -510,3 +513,21 @@ class TestModerateMotion:
         measurement = measure_terrestrial_focus(samples, tile_size_px=_LOW_TEXTURE_TILE)
 
         assert measurement.rejected_moving_tile_count == 1
+
+
+def _shot_noise_ramp(seed: int) -> np.ndarray:
+    """No edges at all: a smooth ramp, bright on the left and dark on the right, with shot noise
+    (its variance follows the signal)."""
+    rng = np.random.default_rng(seed)
+    ramp = np.tile(np.linspace(40000.0, 2000.0, 2048), (256, 1))  # a gentle slope
+    return np.asarray(ramp + rng.normal(0.0, 1.0, ramp.shape) * 8.0 * np.sqrt(ramp))
+
+
+def test_noise_on_a_smooth_gradient_is_never_detail() -> None:
+    """Field bundle 7d5dcae3 (2026-12-02): the UI reported confidence 1.0 for a gradient with no
+    edges. The noisy bright side read as detail against one frame-wide noise floor."""
+    several = analyze_terrestrial_focus([_shot_noise_ramp(seed) for seed in (1, 2, 3)])
+    single = analyze_terrestrial_focus([_shot_noise_ramp(4)])
+
+    assert several.measurement.confidence < 0.5
+    assert single.measurement.confidence < 0.5

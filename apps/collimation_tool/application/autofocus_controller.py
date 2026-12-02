@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 
 import numpy as np
@@ -57,6 +57,8 @@ from astrotool_core.focus.terrestrial_focus_metric import (
 from astrotool_core.timing import SYSTEM_CLOCK, Clock, poll_until
 
 from collimation_tool.application.autofocus_search import (
+    FLAT_CURVE,
+    NO_SHARPNESS_PEAK,
     AutofocusStatus,
     BoundedFocusSearcher,
     BoundedSearchResult,
@@ -103,6 +105,17 @@ SATURATED_AT_MIN_EXPOSURE = "saturated_at_min_exposure"
 #: Issue #58: how often the exposure may be halved at acquisition until the chosen
 #: artificial star is unclipped (2000 ms -> ~0.5 ms); the camera's minimum ends it earlier.
 DEFAULT_MAX_ACQUISITION_EXPOSURE_STEPS = 12
+
+
+#: Terrestrial autofocus whose bounded search sees a flat curve (far from focus, or no detail)
+#: sweeps this wide, in steps of `DEFAULT_WIDE_STEP`, before it gives up.
+DEFAULT_WIDE_SPAN = 8000
+DEFAULT_WIDE_STEP = 500
+#: What the failed sweep says (shown after the status).
+NO_SHARPNESS_PEAK_TEXT = (
+    f"{NO_SHARPNESS_PEAK}: no focus position showed a clear sharpness peak -- point Main at a "
+    "target with sharp edges"
+)
 
 
 class AutofocusMode(Enum):
@@ -178,6 +191,8 @@ class AutofocusController:
         improvement_fraction: float = 0.05,
         final_approach_direction: int = 1,
         envelope_steps: int = DEFAULT_ENVELOPE_STEPS,
+        wide_span: int = DEFAULT_WIDE_SPAN,
+        wide_step: int = DEFAULT_WIDE_STEP,
         star_edge_margin_px: int = 16,
         terrestrial_tile_size_px: int = 64,
         camera_label: str = "unknown",
@@ -238,6 +253,8 @@ class AutofocusController:
         self._improvement_fraction = improvement_fraction
         self._final_approach_direction = final_approach_direction
         self._envelope_steps = envelope_steps
+        self._wide_span = wide_span
+        self._wide_step = max(1, wide_step)
 
     def run(
         self,
@@ -287,7 +304,7 @@ class AutofocusController:
                     final_approach_direction=self._final_approach_direction,
                     envelope_steps=self._envelope_steps,
                     allow_invalid_samples=artificial, require_improvement=artificial,
-                    clock=self._clock,
+                    report_flat=terrestrial, clock=self._clock,
                 )
                 measure = self._build_measurer(mode, tracker)
                 search_result = searcher.search(measure, cancel_check=cancel_check)
@@ -314,18 +331,9 @@ class AutofocusController:
                         override = (AutofocusStatus.NO_USABLE_EVIDENCE, SATURATED_AT_MIN_EXPOSURE)
                     break
                 self._return_to(search_result.start_position)
-            if (
-                override is None
-                and terrestrial
-                and search_result.status in _CURVE_STATUSES
-                and self._clipping_dominated(search_result)
-            ):
-                # Never a bare SUCCESS on a curve the clipped highlights drew (review F3);
-                # never replacing a failure status (review 2 #1). The best position is not
-                # trusted: go back to where the run started, as the searcher does for its own
-                # insufficient evidence (review 2 #4).
-                override = (AutofocusStatus.INSUFFICIENT_EVIDENCE, HIGHLIGHTS_CLIPPED)
-                self._return_to(search_result.start_position)
+            if override is None and terrestrial:
+                search_result = self._widen_if_flat(search_result, cancel_check)
+                override = self._clipped_override(search_result)
         finally:
             # Review 2 #5: restore whenever a lowering was ISSUED -- the camera may apply it
             # later (queued to the UI thread), so reading the value back can still show the
@@ -376,6 +384,61 @@ class AutofocusController:
             start_value=search_result.start_value,
             exposure_attempts=tuple(attempts),
             target_candidates=candidates if artificial else 0,
+        )
+
+    def _clipped_override(
+        self, search_result: BoundedSearchResult
+    ) -> tuple[AutofocusStatus, str | None] | None:
+        """Never a bare SUCCESS on a curve the clipped highlights drew (review F3); never
+        replacing a failure status (review 2 #1). The best position is not trusted: go back to
+        where the run started, as the searcher does for its own insufficient evidence
+        (review 2 #4)."""
+        if search_result.status in _CURVE_STATUSES and self._clipping_dominated(search_result):
+            self._return_to(search_result.start_position)
+            return (AutofocusStatus.INSUFFICIENT_EVIDENCE, HIGHLIGHTS_CLIPPED)
+        return None
+
+    def _widen_if_flat(
+        self, result: BoundedSearchResult, cancel_check: Callable[[], bool] | None
+    ) -> BoundedSearchResult:
+        if result.failure_reason != FLAT_CURVE:
+            return result
+        return self._wide_search(result, cancel_check)
+
+    def _wide_search(
+        self, flat: BoundedSearchResult, cancel_check: Callable[[], bool] | None
+    ) -> BoundedSearchResult:
+        """The bounded search saw a flat curve (field bundle 7d5dcae3: the scene was far from
+        focus): sweep a wide range for the sharpness peak, then search around it as usual.
+        Reports what the whole run did, against the position it started from."""
+        measure = self._measure_terrestrial
+        wide = BoundedFocusSearcher(
+            self._focuser, higher_is_better=True, envelope_steps=self._wide_span,
+            clock=self._clock,
+        ).sweep(measure, cancel_check, step=self._wide_step)
+        samples = flat.samples + wide.samples
+        if wide.status is not AutofocusStatus.SUCCESS:
+            reason = NO_SHARPNESS_PEAK_TEXT if wide.failure_reason == NO_SHARPNESS_PEAK else (
+                wide.failure_reason
+            )
+            return replace(
+                wide, start_position=flat.start_position, start_value=flat.start_value,
+                samples=samples, failure_reason=reason,
+                search_min=wide.search_min, search_max=wide.search_max,
+            )
+        refined = BoundedFocusSearcher(
+            self._focuser, higher_is_better=True,
+            coarse_step=self._coarse_step, fine_step=self._fine_step,
+            max_coarse_steps=self._max_coarse_steps,
+            max_consecutive_no_improve=self._max_consecutive_no_improve,
+            improvement_fraction=self._improvement_fraction,
+            final_approach_direction=self._final_approach_direction,
+            envelope_steps=self._envelope_steps, report_flat=False, clock=self._clock,
+        ).search(measure, cancel_check)
+        return replace(
+            refined, start_position=flat.start_position, start_value=flat.start_value,
+            samples=samples + refined.samples,
+            search_min=wide.search_min, search_max=wide.search_max,
         )
 
     def _after_attempt(self, tracker: StarTargetTracker, candidates: int) -> int:

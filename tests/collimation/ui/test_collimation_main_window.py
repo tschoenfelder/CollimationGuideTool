@@ -4794,6 +4794,7 @@ class TestMountTestMovePanel:
         window._mount_panel._connect_button.setChecked(True)
         window._test_move_panel._connect_button.setChecked(True)
         panel = window._test_move_panel
+        panel._size_buttons[MovementSize.LARGE].setChecked(True)  # about Large steps
 
         def _response(axis: MountAxis, dx_px: float, dy_px: float) -> AxisResponse:
             return AxisResponse(
@@ -4863,6 +4864,7 @@ class TestMountTestMovePanel:
         window._mount_panel._connect_button.setChecked(True)
         window._test_move_panel._connect_button.setChecked(True)
         panel = window._test_move_panel
+        panel._size_buttons[MovementSize.LARGE].setChecked(True)  # about Large steps
 
         assert panel._calibration == {}
         assert panel._nudge_buttons["left"]["Dec -"].isEnabled()
@@ -4949,6 +4951,7 @@ class TestMountTestMovePanel:
             get_right_frame=lambda: _textured_frame((50, 100)),
         )
         panel._connect_button.setChecked(True)
+        panel._size_buttons[MovementSize.LARGE].setChecked(True)  # about Large steps
         # Terrestrial mode -- these synthetic frames have no star for
         # Star mode's own detector to find; terrestrial's "before"
         # capture accepts any frame (only its own "after" correlation

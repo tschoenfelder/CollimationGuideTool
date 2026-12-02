@@ -85,14 +85,15 @@ _DEFAULT_NUDGE_TARGET_FRACTION = 0.5
 #: (25% and 10% by default).
 _DEFAULT_NUDGE_SMALL_FRACTION = _DEFAULT_NUDGE_TARGET_FRACTION / 5
 #: Operator request (2026-11-18): on a mount with angular moves (Terrestrial mode) the RA/Dec
-#: buttons turn the axis by FIXED angles -- Small 1, Medium 5, Large 20 degrees -- independent
+#: buttons turn the axis by FIXED angles -- Small 1, Medium 5, Large 25 degrees (was 20 until
+#: 2026-12-02) -- independent
 #: of camera optics or calibration and not limited by `max_nudge_arcsec` (which still caps
 #: frame-relative screen moves and guide pulses). OnStepAdapter (>= 0.7.17) runs each as one
 #: move; OnStepMountPulseAdapter would split one beyond its single-move bound into equal parts.
 _DEFAULT_NUDGE_TINY_DEG = 0.1  # operator (2026-11-23): a finer RA/Dec step under the 1 deg one
 _DEFAULT_NUDGE_SMALL_DEG = 1.0
 _DEFAULT_NUDGE_MEDIUM_DEG = 5.0
-_DEFAULT_NUDGE_LARGE_DEG = 20.0
+_DEFAULT_NUDGE_LARGE_DEG = 25.0
 _DEFAULT_NUDGE_MEDIUM_FRACTION = _DEFAULT_NUDGE_TARGET_FRACTION / 2
 #: Real report: "calibration doesn't wait for mount to be stabilized" --
 #: MountTestMoveRunner used to capture the "after" frame the instant

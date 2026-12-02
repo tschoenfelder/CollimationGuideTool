@@ -172,9 +172,9 @@ class StreamController:
                 captured_at = self._clock.monotonic()  # after capture: true frame age
                 self.last_cycle_s = captured_at - cycle_start
                 started = frame.exposure_started_at
-                # Diagnostic (2026-11-24): per frame, the cycle, the raw return time and the
-                # stamped exposure start, so a bundle shows how each frame's stamps fall behind.
-                _log.warning(
+                # Per frame, the cycle, the raw return time and the stamped exposure start (DEBUG:
+                # as WARNING these filled the whole application log, field bundle 7d5dcae3).
+                _log.debug(
                     "stream %s frame: cycle_start=%.3f returned=%.3f started=%s exposure=%.4f",
                     self.name,
                     cycle_start,

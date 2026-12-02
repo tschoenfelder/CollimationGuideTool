@@ -257,13 +257,43 @@ def _noise_floor(
     return min(_SOBEL_NOISE_GAIN * sample_variance, float(np.median(energy)))
 
 
+#: White noise of variance v gives a 5-point Laplacian (4c - 4 neighbours) of variance 20 v.
+_LAPLACIAN_NOISE_GAIN = 20.0
+
+
+def _local_noise_floor(binned: list[np.ndarray], tile: int) -> np.ndarray:
+    """Per tile, the Sobel energy the noise of THAT tile contributes (rows x cols).
+
+    Shot noise grows with the signal, so on a scene that is bright on one side and dark on the
+    other the noise energy differs several times across the frame: against one frame-wide floor
+    the noisier tiles read as "detail" (field bundle 7d5dcae3: a smooth gradient with no edges
+    scored confidence 1.0). The noise of a tile is read from the tile itself: the median
+    absolute deviation of its Laplacian (edges are a minority there, so it hardly moves)."""
+    per_sample = []
+    for sample in binned:
+        padded = np.pad(sample, 1, mode="edge")
+        laplacian = (
+            4.0 * sample - padded[:-2, 1:-1] - padded[2:, 1:-1] - padded[1:-1, :-2]
+            - padded[1:-1, 2:]
+        )
+        rows, cols = laplacian.shape[0] // tile, laplacian.shape[1] // tile
+        blocks = laplacian[: rows * tile, : cols * tile].reshape(rows, tile, cols, tile)
+        blocks = blocks.transpose(0, 2, 1, 3).reshape(rows, cols, -1)
+        mad = np.median(np.abs(blocks - np.median(blocks, axis=2, keepdims=True)), axis=2)
+        variance = (1.4826 * mad) ** 2 / _LAPLACIAN_NOISE_GAIN
+        per_sample.append(_SOBEL_NOISE_GAIN * variance)
+    return np.asarray(np.median(per_sample, axis=0))
+
+
 def _clipped_share(selected: np.ndarray, clipped: np.ndarray, floor: float) -> float:
     positive = np.clip(selected - floor, 0.0, None)
     total = float(positive.sum())
     return float(positive[clipped].sum()) / total if total > 0.0 else 0.0
 
 
-def _confidence(selected: np.ndarray, clipped_share: float, floor: float) -> float:
+def _confidence(selected: np.ndarray, clipped_share: float, floor: np.ndarray | float) -> float:
+    """`floor`: the frame-wide noise energy, or per selected tile the larger of that and the
+    tile's own."""
     detail_count = int(np.count_nonzero(selected >= _DETAIL_OVER_FLOOR * floor))
     base = min(1.0, detail_count / _FULL_CONFIDENCE_TILE_COUNT)
     return base * (1.0 - clipped_share)
@@ -336,10 +366,11 @@ def analyze_terrestrial_focus(
         # no usable focus evidence.
         return _no_evidence(moving=rejected_moving, low_texture=int(static_energy.size))
     clipped_share = _clipped_share(selected, clipped[static][order], floor)
+    tile_floor = np.maximum(floor, _local_noise_floor(binned, tile)[static][order])
     return TerrestrialFocusEvidence(
         TerrestrialFocusMeasurement(
             sharpness=sharpness,
-            confidence=_confidence(selected, clipped_share, floor),
+            confidence=_confidence(selected, clipped_share, tile_floor),
             usable_tile_count=int(count),
             rejected_moving_tile_count=rejected_moving,
             rejected_low_texture_tile_count=int(static_energy.size - count),
