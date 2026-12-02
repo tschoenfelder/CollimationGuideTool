@@ -436,6 +436,51 @@ class TestConsistentDirectionFinalApproach:
         assert focuser.get_position() == 2000
 
 
+class TestLastMoveIsDownward:
+    """Operator (2026-12-02): the focuser has hysteresis; the last move into the settled
+    position always goes from higher to lower positions, after first going `backlash_steps`
+    above it -- whichever way the climb itself went."""
+
+    @pytest.mark.parametrize("start", [1500, 2500])
+    def test_the_search_ends_with_a_move_down_onto_the_best_position(self, start: int) -> None:
+        focuser = _MoveTrackingFocuser()
+        focuser.move_absolute(start)
+        focuser.commanded_positions.clear()
+        searcher = BoundedFocusSearcher(
+            focuser, higher_is_better=False, coarse_step=250, fine_step=25, backlash_steps=100
+        )
+
+        result = searcher.search(_v_curve(focuser, best_position=2000))
+
+        assert result.best_position == 2000
+        assert focuser.commanded_positions[-2:] == [2100, 2000]
+
+    def test_the_distance_above_is_configurable(self) -> None:
+        focuser = _MoveTrackingFocuser()
+        focuser.move_absolute(1500)
+        focuser.commanded_positions.clear()
+        searcher = BoundedFocusSearcher(
+            focuser, higher_is_better=False, coarse_step=250, fine_step=25, backlash_steps=40
+        )
+
+        searcher.search(_v_curve(focuser, best_position=2000))
+
+        assert focuser.commanded_positions[-2:] == [2040, 2000]
+
+    def test_zero_backlash_steps_lands_directly(self) -> None:
+        focuser = _MoveTrackingFocuser()
+        focuser.move_absolute(1500)
+        focuser.commanded_positions.clear()
+        searcher = BoundedFocusSearcher(
+            focuser, higher_is_better=False, coarse_step=250, fine_step=25, backlash_steps=0
+        )
+
+        searcher.search(_v_curve(focuser, best_position=2000))
+
+        assert focuser.commanded_positions[-1] == 2000
+        assert focuser.commanded_positions[-2] != 2100
+
+
 class TestInvalidSamplesForASingleArtificialStar:
     """Issue #33 (artificial star): a star that is defocused into a donut,
     saturated, or missing at one focus position is an INVALID sample --

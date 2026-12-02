@@ -8,6 +8,7 @@ device identities and INDI endpoint (#55 D01-D03).
 """
 
 from astrotool_core.config import device_defaults, paths
+from astrotool_core.config.autofocus_settings import AutofocusSettings, load_autofocus_settings
 from astrotool_core.config.camera_settings import (
     DEFAULT_CONFIG_PATH,
     CameraPanelSettings,
@@ -20,6 +21,8 @@ from astrotool_core.config.mount_alignment_settings import (
 )
 
 __all__ = [
+    "AutofocusSettings",
+    "load_autofocus_settings",
     "device_defaults",
     "paths",
     "DEFAULT_CONFIG_PATH",

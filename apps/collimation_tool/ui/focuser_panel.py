@@ -52,6 +52,7 @@ from typing import Any
 
 import numpy as np
 from astrotool_core.acquisition.stable_frame_acquisition import FrameAcquisitionResult
+from astrotool_core.config import load_autofocus_settings
 from astrotool_core.focus.port import FocuserPort
 from astrotool_core.mount.operating_mode import OperatingMode
 from astrotool_core.session import ConnectionFailure, DeviceConnectionService
@@ -167,8 +168,16 @@ class FocuserPanel(QWidget):
         clock: Clock | None = None,
         operating_mode: Callable[[], OperatingMode] | None = None,
         camera_bit_depth: Callable[[], int | None] | None = None,
+        backlash_steps: int | None = None,
     ) -> None:
         super().__init__()
+        #: Operator (2026-12-02): the last move of an Auto Focus run comes from higher to lower
+        #: positions, after first going this far above the target (`[autofocus] backlash_steps`).
+        self._backlash_steps = (
+            backlash_steps
+            if backlash_steps is not None
+            else load_autofocus_settings().backlash_steps
+        )
         #: Issue #58 review N3: the paired camera's bit depth (its full scale for the
         #: artificial-star clipping test), read on the GUI thread when a run starts.
         self._camera_bit_depth = camera_bit_depth
@@ -469,6 +478,7 @@ class FocuserPanel(QWidget):
             camera_label=self._optical_train_label,
             focuser_label=self._optical_train_label,
             camera_bit_depth=self._snapshot_bit_depth(),
+            backlash_steps=self._backlash_steps,
         )
         started = self._autofocus_runner.submit(controller, self._autofocus_mode())
         if not started:

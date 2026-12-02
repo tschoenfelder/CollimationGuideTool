@@ -15,6 +15,7 @@ from astrotool_core.acquisition.stable_frame_acquisition import (
     FrameAcquisitionStatus,
 )
 from astrotool_core.focus.fake_focuser import FakeFocuser
+from astrotool_core.focus.port import FocuserMoveResult
 from astrotool_core.timing import FakeClock
 from collimation_tool.application.autofocus_controller import (
     AutofocusController,
@@ -28,11 +29,21 @@ _BEST = 500
 _NOISE = 300.0
 
 
+class _RecordingFocuser(FakeFocuser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.commanded: list[int] = []
+
+    def move_absolute(self, steps: int) -> FocuserMoveResult:
+        self.commanded.append(steps)
+        return super().move_absolute(steps)
+
+
 class _Scene:
     """Faint bars blurred by |position - 500| / 20 px (sigma): a sharp view only near 500."""
 
     def __init__(self, *, detail: bool, start: int) -> None:
-        self.focuser = FakeFocuser()
+        self.focuser = _RecordingFocuser()
         self.focuser.move_absolute(start)
         self.detail = detail
         self._rng = np.random.default_rng(11)
@@ -152,3 +163,14 @@ def test_cancelling_a_sweep_before_any_peak_goes_back_to_the_start() -> None:
 
     assert result.status is AutofocusStatus.CANCELLED
     assert scene.focuser.get_position() == 3000
+
+
+def test_the_whole_run_ends_with_a_move_down_onto_the_focus_position() -> None:
+    """Operator (2026-12-02): the focuser has hysteresis, so the last move goes from higher to
+    lower positions (first 100 steps above the target by default)."""
+    scene = _Scene(detail=True, start=3000)
+
+    result = scene.run()
+
+    assert result.status is AutofocusStatus.SUCCESS and result.best_position is not None
+    assert scene.focuser.commanded[-2:] == [result.best_position + 100, result.best_position]
