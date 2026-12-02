@@ -270,56 +270,45 @@ def _high_pass(frame: np.ndarray) -> np.ndarray:
     return np.asarray(data - smooth)
 
 
-#: Weighting by structure (field bundle 657d6f56, 2026-12-02): in a daytime scene the detail is
-#: often a tree line or a pylon at one side of a mostly smooth frame; the rest is sensor noise,
-#: which dilutes the normalised score (real matches read 0.11-0.27, near the 0.15 floor, and
-#: were refused). Blocks of the high-passed frame count in proportion to how far their gradient
-#: energy rises above the frame's typical (noise) block. Unrelated noise still scores about
-#: 0.06 at most, real matches about twice what they scored unweighted.
-_WEIGHT_BLOCKS_PER_SIDE = 32
-_WEIGHT_NOISE_MARGIN = 1.2
-_WEIGHT_FULL_AT_TOP_SHARE = 0.5
-#: Without a clear structured part (the top blocks barely above the median) nothing is weighted.
-_WEIGHT_MIN_CONTRAST = 1.3
-
-
-def _structure_weight(high_passed: np.ndarray) -> np.ndarray | None:
-    """Per-pixel 0..1 weight: the structured part of `high_passed`; None when no part of the
-    frame stands out from the rest (a uniformly textured frame)."""
-    height, width = high_passed.shape
-    block = max(4, min(height, width) // _WEIGHT_BLOCKS_PER_SIDE)
-    rows, cols = height // block, width // block
-    if rows < 4 or cols < 4:
-        return None
-    gx = np.diff(high_passed, axis=1, prepend=high_passed[:, :1])
-    gy = np.diff(high_passed, axis=0, prepend=high_passed[:1, :])
-    energy = (gx * gx + gy * gy)[: rows * block, : cols * block]
-    blocks = energy.reshape(rows, block, cols, block).mean(axis=(1, 3))
-    typical = float(np.median(blocks))
-    top = float(np.percentile(blocks, 95))
-    if typical <= 0.0 or top < _WEIGHT_MIN_CONTRAST * typical:
-        return None
-    floor = _WEIGHT_NOISE_MARGIN * typical
-    span = _WEIGHT_FULL_AT_TOP_SHARE * top - floor
-    if span <= 0.0:
-        return None
-    weights = np.clip((blocks - floor) / span, 0.0, 1.0)
-    full = np.zeros((height, width))
-    full[: rows * block, : cols * block] = np.kron(weights, np.ones((block, block)))
-    return _box_blur(full, block | 1)
-
-
 def _prepare(frame: np.ndarray) -> np.ndarray:
-    """The part of `frame` that carries a shift: its smooth part removed, then weighted by
-    structure."""
-    high_passed = _high_pass(frame)
-    weight = _structure_weight(high_passed)
-    return high_passed if weight is None else high_passed * weight
+    """The part of `frame` that carries a shift when the smooth part is removed."""
+    return _high_pass(frame)
+
+
+#: How far the correlation peak must stand out from the rest of the correlation surface, in
+#: robust standard deviations (median / MAD of the surface), to count as a match even when its
+#: normalised score is below `min_score`. Field bundle c427741c (2026-12-02): Main at dusk
+#: (gain 3800, 2 s) is mostly sensor noise; the right shift scored only 0.02 but stood 50
+#: deviations above the surface. Unrelated real frames reached 22 (white noise: 5), so 32 keeps
+#: a margin on both sides.
+_MIN_PEAK_SIGMAS = 32.0
+_SURFACE_SAMPLE_STRIDE = 7
+#: The plain and the gradient-free view agree on a shift when they differ by no more than this
+#: (real pairs differ by 2-4 px; the sky ridge by 40-200 px).
+_AGREEMENT_PX = 8.0
+#: A peak of the gradient-free view this close to zero is taken for a fixed sensor pattern (it
+#: showed up 4 px off zero at z=71 on a real 163 px move), never for a shift.
+_FIXED_PATTERN_PX = 8.0
+
+
+def _peak_sigmas(correlation: np.ndarray, peak: float) -> float:
+    """How many robust standard deviations `peak` lies above the correlation surface."""
+    sample = correlation.ravel()[::_SURFACE_SAMPLE_STRIDE]
+    center = float(np.median(sample))
+    spread = 1.4826 * float(np.median(np.abs(sample - center)))
+    return (peak - center) / max(spread, 1e-12)
 
 
 def _correlate(
     before: np.ndarray, after: np.ndarray, *, filtered: bool = True
 ) -> tuple[float, float, float] | None:
+    result = _correlate_full(before, after, filtered=filtered)
+    return None if result is None else result[:3]
+
+
+def _correlate_full(
+    before: np.ndarray, after: np.ndarray, *, filtered: bool = True
+) -> tuple[float, float, float, float] | None:
     """The shared normalized-cross-correlation core -- mean-subtract,
     energy-normalize, FFT-correlate, find the peak, unwrap it to a
     (dx, dy) shift in `before`/`after`'s own pixel units. `None` if
@@ -346,7 +335,7 @@ def _correlate(
     score = float(correlation[peak_row, peak_col])
     dy = float(peak_row if peak_row <= height // 2 else peak_row - height)
     dx = float(peak_col if peak_col <= width // 2 else peak_col - width)
-    return dx, dy, score
+    return dx, dy, score, _peak_sigmas(correlation, score)
 
 
 def _box_downsample(frame: np.ndarray, factor: int) -> np.ndarray:
@@ -460,6 +449,7 @@ def _measure_with_tier(
     min_score: float,
     max_saturated_fraction: float,
     filtered: bool = True,
+    accept_weak_zero: bool = False,
 ) -> tuple[TranslationOffset | None, str]:
     """Shared implementation behind both `measure_translation_offset()` and
     `measure_translation_offset_with_tier()` -- one estimator, one code path.
@@ -496,29 +486,59 @@ def _measure_with_tier(
     # instead, applied once rather than per frequency bin. See
     # `_correlate`'s own docstring -- shared with the downsample fallback
     # below.
-    result = _correlate(before, after, filtered=filtered)
+    result = _correlate_full(before, after, filtered=False)
     if result is None:
         return None, "none"
-    dx, dy, score = result
-    if score < min_score:
-        # Real incident 93ba361f: before giving up outright, retry at a
-        # reduced resolution -- see `_FALLBACK_DOWNSAMPLE_FACTOR`'s own
-        # docstring for why (independent per-pixel sensor noise can
-        # swamp a real shift's contribution to this module's own
-        # whole-frame energy normalization at full resolution, even
-        # though the shift is still clearly recoverable once that noise
-        # is averaged down).
-        fallback = _fallback_downsampled_match(
-            before, after, min_score, full_res_offset=(dx, dy), filtered=filtered
-        )
-        return fallback, ("fallback_x8" if fallback is not None else "none")
+    dx, dy, score, sigmas = result
+    if score >= min_score:
+        if filtered:
+            # A smooth gradient (a sky) can win the plain correlation at (or hugging) zero
+            # whatever moved. When the
+            # gradient-free view finds a distinct peak somewhere else, that one is the shift;
+            # when it agrees with the plain peak, nothing changes.
+            rescued = _gradient_free_shift(before, after)
+            if rescued is not None and (
+                abs(rescued.dx_px - dx) > _AGREEMENT_PX or abs(rescued.dy_px - dy) > _AGREEMENT_PX
+            ):
+                return rescued, "full_res"
+        # The peak position wraps around at the frame edges (a shift of -1 looks identical to
+        # a shift of height-1 under a circular assumption); `_correlate` already unwrapped it.
+        return TranslationOffset(dx_px=dx, dy_px=dy, score=score), "full_res"
+    # Real incident 93ba361f: before giving up outright, retry at a reduced resolution -- see
+    # `_FALLBACK_DOWNSAMPLE_FACTOR`'s own docstring for why (independent per-pixel sensor
+    # noise can swamp a real shift's contribution to the whole-frame energy normalization at
+    # full resolution, even though the shift is still clearly recoverable once averaged down).
+    fallback = _fallback_downsampled_match(
+        before, after, min_score, full_res_offset=(dx, dy), filtered=False
+    )
+    if fallback is not None:
+        return fallback, "fallback_x8"
+    if filtered:
+        rescued = _gradient_free_shift(before, after)
+        if rescued is not None:
+            return rescued, "full_res"
+    if accept_weak_zero and (dx, dy) == (0.0, 0.0) and sigmas >= _MIN_PEAK_SIGMAS:
+        # Two frames of one noisy view: nothing measurable moved, and the peak at zero lag
+        # stands far above the surface (for the stability check, which expects zero).
+        return TranslationOffset(dx_px=0.0, dy_px=0.0, score=score), "full_res"
+    return None, "none"
 
-    # The peak position wraps around at the frame edges (a shift of -1
-    # looks identical to a shift of height-1 under a circular assumption)
-    # -- fold anything past the frame's midpoint back to the equivalent
-    # negative shift. Already done inside `_correlate` itself, so `dx`/
-    # `dy` here are already unwrapped.
-    return TranslationOffset(dx_px=dx, dy_px=dy, score=score), "full_res"
+
+def _gradient_free_shift(before: np.ndarray, after: np.ndarray) -> TranslationOffset | None:
+    """A NON-ZERO shift found with the smooth part of both frames removed, accepted only when
+    its peak stands `_MIN_PEAK_SIGMAS` above the correlation surface. Field bundles 8dc5b540,
+    657d6f56, c427741c (2026-12-02): a smooth sky grading into a tree line wins the plain
+    correlation at zero shift whatever the mount did (a confident (0, 0) at 0.9-0.99), and a
+    mostly-noise frame (Main at dusk, gain 3800) has its right peak at only 0.02. A peak at
+    (or within `_FIXED_PATTERN_PX` of) zero from this view is never trusted: a fixed sensor
+    pattern also peaks there."""
+    result = _correlate_full(before, after, filtered=True)
+    if result is None:
+        return None
+    dx, dy, score, sigmas = result
+    if max(abs(dx), abs(dy)) <= _FIXED_PATTERN_PX or sigmas < _MIN_PEAK_SIGMAS or score <= 0.0:
+        return None
+    return TranslationOffset(dx_px=dx, dy_px=dy, score=score)
 
 
 def measure_translation_offset_with_tier(
@@ -528,10 +548,12 @@ def measure_translation_offset_with_tier(
     min_score: float = _DEFAULT_MIN_SCORE,
     max_saturated_fraction: float = _DEFAULT_MAX_SATURATED_FRACTION,
     filtered: bool = True,
+    accept_weak_zero: bool = False,
 ) -> tuple[TranslationOffset | None, str]:
-    """`filtered=False`: the plain mean-subtracted correlation, without removing the smooth part
-    or weighting by structure -- for telling that two frames of a smooth, featureless view are
-    the same (nothing in them can show a shift, but nothing moved either).
+    """`filtered=False`: only the plain mean-subtracted correlation, never the second look with
+    the smooth part removed (`_gradient_free_shift`). `accept_weak_zero`: also accept a zero
+    shift whose score is low but whose peak is unmistakable (a stability check of a noisy,
+    unmoving view).
 
     Diagnostic variant of `measure_translation_offset()` that also
     reports which internal tier produced the result -- `"full_res"`,
@@ -542,7 +564,9 @@ def measure_translation_offset_with_tier(
     itself -- the tier is diagnostic metadata about the ONE estimator's own
     internal strategy selection, not a second, competing estimator. See
     `measure_translation_offset()`'s own docstring for the algorithm."""
-    return _measure_with_tier(before, after, min_score, max_saturated_fraction, filtered)
+    return _measure_with_tier(
+        before, after, min_score, max_saturated_fraction, filtered, accept_weak_zero
+    )
 
 
 def measure_translation_offset(
