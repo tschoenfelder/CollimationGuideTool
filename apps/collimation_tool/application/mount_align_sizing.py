@@ -136,11 +136,14 @@ class CalibrationSizing:
         #: Each axis's net commanded displacement so far this run (ms) -- see the panel's
         #: `_abort_calibration`, which returns the mount by exactly this net.
         self.axis_net_pulse_ms: dict[MountAxis, int] = {MountAxis.AXIS1: 0, MountAxis.AXIS2: 0}
+        #: The direction each axis last moved in this run (absent: not moved yet).
+        self.last_direction: dict[MountAxis, AxisDirection] = {}
 
     # ---- run setup ----------------------------------------------------------------------
     def reset_net(self) -> None:
         self.axis_net_pulse_ms = {MountAxis.AXIS1: 0, MountAxis.AXIS2: 0}
         self.axis_net_arcsec = {MountAxis.AXIS1: 0.0, MountAxis.AXIS2: 0.0}
+        self.last_direction = {}
 
     def start(
         self,
@@ -390,6 +393,7 @@ class CalibrationSizing:
         self.axis_net_pulse_ms[step.axis] += (
             duration_ms if step.direction is AxisDirection.POSITIVE else -duration_ms
         )
+        self.last_direction[step.axis] = step.direction
 
     def account_arcsec(
         self, step: CalibrationStep, duration_ms: int, angular_arcsec: float | None
@@ -519,6 +523,29 @@ class CalibrationSizing:
             if step.axis in self.axis_arcsec:
                 self.axis_arcsec[second] = self.axis_arcsec[step.axis]
         return False
+
+    def takeup_for(self, step: CalibrationStep) -> CalibrationStep | None:
+        """An unmeasured take-up pulse before a measured step that starts a new direction.
+
+        Field bundle 826c2459 (2026-12-02, tight clutches): the first move in each direction
+        shifted the image by 7-90 px instead of ~620 (the gear backlash swallowed it), and the
+        repeat was not a steady move either, so the matrix came out with axes 67 deg apart.
+        One step-sized pulse in the step's own direction closes the slack before the measured
+        step starts. The first move of an axis (direction unknown) and every reversal --
+        including the retry after an undone probe -- get one."""
+        if (
+            self.policy is None
+            or not self.angular_active  # the evidence is for angular (axis GOTO) moves only
+            or step.role not in (CalibrationStepRole.FIRST, CalibrationStepRole.REPEAT)
+            or self.last_direction.get(step.axis) is step.direction
+        ):
+            return None
+        return CalibrationStep(
+            step.axis,
+            step.direction,
+            CalibrationStepRole.RETURN,
+            duration_ms=self.step_duration_ms(step),
+        )
 
     def undo_probe(self, step: CalibrationStep) -> list[CalibrationStep]:
         """Unmeasured RETURN pulses that bring the axis back to where it started right after a

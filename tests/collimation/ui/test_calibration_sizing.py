@@ -36,6 +36,7 @@ from astrotool_core.testing.fake_mount import FakeAngularMountAdapter
 from astrotool_core.testing.fake_mount_park import FakeMountPark
 from astrotool_core.timing import FakeClock
 from collimation_tool.application.mount_align_plan import MovementSize
+from collimation_tool.application.mount_align_sizing import CalibrationSizing
 from collimation_tool.ui.mount_test_move_panel import MountTestMovePanel
 from collimation_tool.ui.mount_test_move_runner import MountTestMoveRunner
 
@@ -167,13 +168,16 @@ def _moves(rig: _PhysicsRig, axis: MountAxis | None = None) -> list[float]:
 
 
 def _forward_moves(rig: _PhysicsRig, axis: MountAxis) -> list[float]:
-    """The sized moves of `axis` in its positive direction: the probes and the measured steps,
-    without the corrective returns that undo a discarded probe (those go negative)."""
-    return [
-        d
-        for a, direction, d in rig.mount.angular_log
-        if a is axis and direction is AxisDirection.POSITIVE
-    ]
+    """The distinct sizes of `axis`'s positive moves in the order they were first used: the
+    probes and measured steps, without the corrective returns that undo a discarded probe
+    (those go negative) and with each take-up pulse folded into the step it precedes."""
+    sizes: list[float] = []
+    for a, direction, d in rig.mount.angular_log:
+        if a is axis and direction is AxisDirection.POSITIVE and (
+            not sizes or abs(sizes[-1] - d) > 1e-6
+        ):
+            sizes.append(d)
+    return sizes
 
 
 class TestSizedCalibration:
@@ -202,8 +206,9 @@ class TestSizedCalibration:
             log = rig.mount.angular_log
             positive = [d for a, dr, d in log if a is axis and dr is AxisDirection.POSITIVE]
             negative = [d for a, dr, d in log if a is axis and dr is AxisDirection.NEGATIVE]
-            # Same nominal magnitudes in both directions (only the mirror image).
-            assert sorted(positive) == sorted(negative)
+            # Both directions travel the same total (only the mirror image): the take-up pulses
+            # and the returns of discarded probes cancel out.
+            assert sum(positive) == pytest.approx(sum(negative), abs=1e-6)
         panel.stop()
 
     def test_the_narrow_camera_calibrates_in_the_25_percent_band(self, qapp: object) -> None:
@@ -301,10 +306,38 @@ class TestAdaptiveResizing:
         _run(panel)
 
         log = [(a, d, arcsec) for a, d, arcsec in rig.mount.angular_log if a is MountAxis.AXIS2]
-        assert log[0][1] is AxisDirection.POSITIVE
-        assert log[1][1] is AxisDirection.NEGATIVE  # the undo comes before the retry
-        assert log[1][2] == pytest.approx(log[0][2], abs=1.0)
-        assert log[2][1] is AxisDirection.POSITIVE
+        # take-up + probe go out, the first negative move undoes both before the retry starts
+        first_negative = next(
+            i for i, (_a, d, _s) in enumerate(log) if d is AxisDirection.NEGATIVE
+        )
+        assert first_negative == 2
+        assert log[0][1] is AxisDirection.POSITIVE and log[1][1] is AxisDirection.POSITIVE
+        assert log[first_negative][2] == pytest.approx(log[0][2] + log[1][2], abs=1.0)
+        assert log[first_negative + 1][1] is AxisDirection.POSITIVE  # the retry's own take-up
+        panel.stop()
+
+    def test_every_new_direction_starts_with_a_take_up_pulse(self, qapp: object) -> None:
+        """Field bundle 826c2459 (tight clutches): the first move in each direction lost almost
+        all of its travel to the gear backlash. A step-sized pulse in the step's own direction
+        goes first: the axis's first move, every reversal."""
+        rig = _PhysicsRig(FakeAngularMountAdapter(), {"left": 3.0, "right": 12.0})
+        panel = _panel(rig)
+
+        _run(panel)
+
+        log = [
+            (d, round(arcsec, 1))
+            for a, d, arcsec in rig.mount.angular_log
+            if a is MountAxis.AXIS2
+        ]
+        # after the discarded probe was undone (the first negative move): the accepted size
+        undo = next(i for i, (d, _s) in enumerate(log) if d is AxisDirection.NEGATIVE)
+        log = log[undo + 1 :]
+        # one pulse before the FIRST step of each direction, then FIRST and REPEAT of that size
+        pos, neg = AxisDirection.POSITIVE, AxisDirection.NEGATIVE
+        assert [d for d, _s in log[:6]] == [pos, pos, pos, neg, neg, neg]
+        assert len({size for _d, size in log[:3]}) == 1
+        assert len({size for _d, size in log[3:6]}) == 1
         panel.stop()
 
     def test_discarded_probe_moves_do_not_leave_the_mount_displaced(self, qapp: object) -> None:
@@ -407,3 +440,69 @@ class TestCalibratedMovesMoveTheRequestedFraction:
         assert rig.mount.pulse_log == []
         panel.stop()
 
+
+
+class _BacklashRig(_PhysicsRig):
+    """A mount whose gears have `backlash_arcsec` of slack: after a reversal (and on an axis's
+    first move) that much of the next move is lost -- field bundle 826c2459."""
+
+    def __init__(
+        self, mount: FakeAngularMountAdapter, true_scale: dict[str, float], backlash_arcsec: float
+    ) -> None:
+        super().__init__(mount, true_scale)
+        self.backlash_arcsec = backlash_arcsec
+
+    def offset(self, key: str) -> tuple[int, int]:
+        px_per_arcsec = 1.0 / self.true_scale[key]
+        position = {MountAxis.AXIS1: 0.0, MountAxis.AXIS2: 0.0}
+        last: dict[MountAxis, AxisDirection] = {}
+        slack = {MountAxis.AXIS1: 0.0, MountAxis.AXIS2: 0.0}
+        for axis, direction, arcsec in self.mount.angular_log:
+            if last.get(axis) is not direction:
+                slack[axis] = self.backlash_arcsec
+            last[axis] = direction
+            moved = max(0.0, arcsec - slack[axis])
+            slack[axis] = max(0.0, slack[axis] - arcsec)
+            position[axis] += moved * (1 if direction is AxisDirection.POSITIVE else -1)
+        dx = position[MountAxis.AXIS1] * px_per_arcsec
+        dy = position[MountAxis.AXIS2] * px_per_arcsec
+        return round(dy), round(dx)
+
+
+def _first_over_repeat(panel: MountTestMovePanel) -> list[float]:
+    ratios = []
+    for characterizations in panel._results.characterizations.values():
+        for characterization in characterizations.values():
+            if characterization.repeat.magnitude_px > 0:
+                ratios.append(
+                    characterization.first.magnitude_px / characterization.repeat.magnitude_px
+                )
+    return ratios
+
+
+class TestBacklashTakeUp:
+    def test_with_the_take_up_pulse_the_first_move_of_a_direction_is_already_a_full_move(
+        self, qapp: object
+    ) -> None:
+        rig = _BacklashRig(FakeAngularMountAdapter(), {"left": 3.0, "right": 12.0}, 100.0)
+        panel = _panel(rig)
+
+        _run(panel)
+
+        ratios = _first_over_repeat(panel)
+        assert ratios, "no direction was characterised"
+        assert min(ratios) >= 0.85, ratios
+        panel.stop()
+
+    def test_without_the_take_up_pulse_the_first_move_loses_its_travel(
+        self, qapp: object, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Pins what the take-up pulse fixes."""
+        monkeypatch.setattr(CalibrationSizing, "takeup_for", lambda _self, _step: None)
+        rig = _BacklashRig(FakeAngularMountAdapter(), {"left": 3.0, "right": 12.0}, 100.0)
+        panel = _panel(rig)
+
+        _run(panel)
+
+        assert min(_first_over_repeat(panel)) < 0.7
+        panel.stop()
