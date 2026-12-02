@@ -6,6 +6,7 @@ sharpness peak and searches around it, or says that none exists."""
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 
 import numpy as np
 from astrotool_core.acquisition.stable_frame_acquisition import (
@@ -57,7 +58,9 @@ class _Scene:
             ),
         )
 
-    def run(self) -> AutofocusResult:
+    def run(
+        self, *, cancel_check: Callable[[], bool] | None = None, wide_span: int = 4000
+    ) -> AutofocusResult:
         return AutofocusController(
             self.focuser,
             get_frame=lambda: self.wait_for_frame(0.0, 1.0).frame.pixels,  # type: ignore[union-attr]
@@ -65,10 +68,10 @@ class _Scene:
             set_auto_exposure_paused=lambda _paused: None,
             coarse_step=100,
             fine_step=10,
-            wide_span=4000,
+            wide_span=wide_span,
             wide_step=200,
             clock=FakeClock(),
-        ).run(AutofocusMode.TERRESTRIAL)
+        ).run(AutofocusMode.TERRESTRIAL, cancel_check)
 
 
 def test_a_start_far_from_focus_is_swept_wide_and_then_focused() -> None:
@@ -104,3 +107,48 @@ def test_a_start_near_focus_does_not_sweep() -> None:
     assert result.best_position is not None
     assert abs(result.best_position - _BEST) <= 60
     assert all(abs(point.position - 600) <= 1000 for point in result.samples)
+
+
+def test_the_sweep_stops_once_it_is_past_the_peak() -> None:
+    """Field bundle a0cdf473: the sweep passed the sharp image and went on to the far end."""
+    scene = _Scene(detail=True, start=3000)
+
+    result = scene.run()
+
+    assert result.status is AutofocusStatus.SUCCESS
+    sweep_positions = [
+        point.position for point in result.samples if abs(point.position - 3000) > 300
+    ]
+    assert max(sweep_positions) <= 2000  # the range reaches 7000
+
+
+def test_a_peak_just_below_the_range_is_followed_down_until_the_curve_turns_over() -> None:
+    scene = _Scene(detail=True, start=2700)  # the range 700..4700 starts just above the peak
+
+    result = scene.run(wide_span=2000)
+
+    assert result.status is AutofocusStatus.SUCCESS, (result.status, result.failure_reason)
+    assert result.best_position is not None
+    assert abs(result.best_position - _BEST) <= 60
+    assert min(point.position for point in result.samples) < 700
+
+
+def test_cancelling_a_sweep_goes_back_to_the_sharp_position_not_the_start() -> None:
+    """Field bundle a0cdf473: after Cancel the focuser stayed in the blurry area."""
+    scene = _Scene(detail=True, start=3000)
+
+    # cancelled while the sweep stands just above the peak
+    result = scene.run(cancel_check=lambda: scene.focuser.get_position() == 600)
+
+    assert result.status is AutofocusStatus.CANCELLED
+    assert abs(scene.focuser.get_position() - _BEST) <= 100
+    assert result.best_position == scene.focuser.get_position()
+
+
+def test_cancelling_a_sweep_before_any_peak_goes_back_to_the_start() -> None:
+    scene = _Scene(detail=False, start=3000)
+
+    result = scene.run(cancel_check=lambda: scene.focuser.get_position() == 1400)
+
+    assert result.status is AutofocusStatus.CANCELLED
+    assert scene.focuser.get_position() == 3000
