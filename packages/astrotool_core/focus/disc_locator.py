@@ -84,17 +84,22 @@ def locate_discs(frame: np.ndarray) -> list[Disc]:
     return discs
 
 
-def locate_main_disc(frame: np.ndarray) -> Disc | None:
-    """The largest disc of `frame`, found on a binned copy (quick enough for repeated use on
-    a large sensor); None when nothing stands out."""
+def locate_all_discs(frame: np.ndarray) -> list[Disc]:
+    """Every lit disc of `frame` in frame pixels, the largest first -- found on a binned copy
+    (quick enough for repeated use on a large sensor); [] when nothing stands out."""
     pixels = np.asarray(frame, dtype=np.float32)
     b = max(1, pixels.shape[1] // _QUICK_WIDTH_PX)
     height, width = pixels.shape[0] // b, pixels.shape[1] // b
     if b > 1:
         pixels = pixels[: height * b, : width * b].reshape(height, b, width, b).mean(axis=(1, 3))
-    discs = locate_discs(pixels)
-    if not discs:
-        return None
-    disc = discs[0]
     offset = (b - 1) / 2.0
-    return Disc(disc.x * b + offset, disc.y * b + offset, disc.radius_px * b, disc.touches_edge)
+    return [
+        Disc(disc.x * b + offset, disc.y * b + offset, disc.radius_px * b, disc.touches_edge)
+        for disc in locate_discs(pixels)
+    ]
+
+
+def locate_main_disc(frame: np.ndarray) -> Disc | None:
+    """The largest disc of `frame`; None when nothing stands out."""
+    discs = locate_all_discs(frame)
+    return discs[0] if discs else None
